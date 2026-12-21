@@ -3,17 +3,19 @@ import asyncio
 import json
 import re
 import sys
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
 
 from .backend import Preview
 
 PREFIX = "credentials_"
 DESCRIPTIONS = {
-    "status": "Verify a fresh synthetic session for one authorized collection.",
-    "sync": "Synchronize an isolated synthetic session. No persistent state.",
+    "status": "Verify a fresh session for one authorized collection.",
+    "sync": "Synchronize an isolated session. No persistent state.",
     "list_collections": "Describe the single authorized collection by exact IDs.",
-    "search": "Match public synthetic labels. Offset counts visible matches only.",
-    "get_metadata": "Return public synthetic metadata for a single visible item.",
+    "search": "Match public labels. Offset counts visible matches only.",
+    "get_metadata": "Return public metadata for a single visible item.",
     "check_access": "Check one action in scope. Metadata requires item_id.",
 }
 ID = {"type": "string", "pattern": "^[a-z0-9_-]{1,64}$"}
@@ -73,15 +75,21 @@ def project(snapshot, org, collection, action, target, args):
     match, = (c for c in snapshot.collections if (c.org, c.key) == (org, collection))
     if target == "get_metadata" or action == "search":
         # Require exclusive membership even if a future grant covers more scopes.
-        visible = [{"item_id": i.key, "label": i.label} for i in snapshot.items
-                   if i.org == org and i.collections == {collection}]
+        visible = (i for i in snapshot.items
+                   if i.org == org and i.collections == {collection})
         if target == "get_metadata":
-            item, = (row for row in visible if row["item_id"] == args["item_id"])
+            item, = (row for row in visible if row.key == args["item_id"])
             if action == "get_metadata":
-                return item
+                result = {"item_id": item.key, "label": item.label}
+                details = item.metadata
+                if details:
+                    result.update(has_password=details.has_password, has_totp=details.has_totp,
+                                  has_notes=details.has_notes, uri_hosts=list(details.uri_hosts))
+                return result
         else:
             query = args.get("query", "").casefold()
-            hits = [row for row in visible if query in row["label"].casefold()]
+            hits = [{"item_id": i.key, "label": i.label}
+                    for i in visible if query in i.label.casefold()]
             start = args.get("offset", 0)
             end = start + args.get("limit", 10)
             return {"items": hits[start:end], "total": len(hits),
@@ -91,18 +99,21 @@ def project(snapshot, org, collection, action, target, args):
     if action == "list_collections":
         return {"collections": [{"organization_id": org, "collection_id": collection,
                                  "name": match.name}]}
-    return {"backend": "mock", "synced": True}
+    return {"backend": snapshot.backend, "synced": True}
 
 
 def audit(action, outcome):
     print(json.dumps({"action": action, "outcome": outcome}), file=sys.stderr, flush=True)
 
 
+@dataclass(frozen=True, repr=False)
 class Service:
-    def __init__(self, subject=None, grants=(), backend=None):
-        self.subject = subject
-        self.grants = frozenset(grants)
-        self.backend = backend or Preview()
+    subject: Optional[str] = None
+    grants: frozenset = frozenset()
+    backend: object = field(default_factory=Preview)
+
+    def __post_init__(self):
+        object.__setattr__(self, "grants", frozenset(self.grants))
 
     async def call(self, name, args):
         action = name[len(PREFIX):] if isinstance(name, str) and name in TOOLS else "unknown"

@@ -84,7 +84,11 @@ class Connection:
         if self.state != "ready":
             return error(key, -32600)
         if method == "tools/list":
-            return emit(key, result={"tools": list(TOOLS.values())})
+            tools = list(TOOLS.values())
+            if getattr(self.service.backend, "open_world", False):
+                tools = [dict(tool, annotations=dict(tool["annotations"], openWorldHint=True))
+                         for tool in tools]
+            return emit(key, result={"tools": tools})
         if method != "tools/call":
             return error(key, -32601)
         if (params.keys() - {"name", "arguments", "_meta"}
@@ -125,18 +129,23 @@ class Connection:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def main():
-    if len(sys.argv) != 1:
-        return 2
+def serve(service):
     try:
-        # The fixed Preview principal is scoped to this process and synthetic data.
-        service = Service("fixture-reader", preview_grants())
         asyncio.run(Connection(service).run(), debug=False)
     except (asyncio.CancelledError, KeyboardInterrupt):
         return 0
     except Exception:
         return 1
     return 0
+
+
+def main():
+    if len(sys.argv) != 1:
+        return 2
+    try:
+        return serve(Service("fixture-reader", preview_grants()))
+    except Exception:
+        return 1
 
 
 if __name__ == "__main__":

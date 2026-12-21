@@ -1,1 +1,1 @@
-"""Read-only synthetic credential metadata."""
+"""Read-only credential metadata, offline by default."""

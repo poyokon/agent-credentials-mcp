@@ -20,7 +20,7 @@ CASES = {
 }
 
 
-class Wire(unittest.TestCase):
+class WireHarness(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory()
@@ -102,6 +102,11 @@ class Wire(unittest.TestCase):
         return self.rpc("tools/call", {"name": name, "arguments": {**BASE, **fields},
                                        "_meta": {"subject": MARK}})["result"]
 
+    def denied(self):
+        return {"isError": True, "content": [{"type": "text", "text": "Unavailable"}]}
+
+
+class Wire(WireHarness):
     def test_installed_tools(self):
         self.start()
         tools = self.rpc("tools/list")["result"]["tools"]
@@ -126,9 +131,6 @@ class Wire(unittest.TestCase):
             for bad in ({"subject": MARK}, {"organization_id": "org-b"},
                         {"collection_id": "red"}, {"collection_id": "missing"}):
                 self.assertEqual(self.call(name, **fields, **bad), self.denied())
-
-    def denied(self):
-        return {"isError": True, "content": [{"type": "text", "text": "Unavailable"}]}
 
     def test_no_oracles_or_admin_inputs(self):
         self.start()

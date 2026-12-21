@@ -18,11 +18,24 @@ class Collection:
 
 
 @dataclass(frozen=True)
+class LoginMetadata:
+    has_password: bool
+    has_totp: bool
+    has_notes: bool
+    uri_hosts: tuple
+
+
+@dataclass(frozen=True)
 class Item:
     org: Optional[str]
     collections: frozenset
     key: str
     label: str
+    metadata: Optional[LoginMetadata] = None
+
+
+@dataclass(frozen=True)
+class FixtureItem(Item):
     password: str = field(default=CANARY, repr=False)
     uri: str = field(default="https://example.invalid/?token=" + CANARY, repr=False)
 
@@ -31,18 +44,19 @@ class Item:
 class Snapshot:
     collections: tuple
     items: tuple
+    backend: str = "mock"
 
 
 FIXTURE = Snapshot(
     (Collection("org-a", "blue", "Demo"),
      Collection("org-a", "red", "Demo"),
      Collection("org-b", "blue", "Demo")),
-    (Item("org-a", frozenset({"red"}), "hidden", "Restricted"),
-     Item("org-a", frozenset({"blue"}), "one", "Demo mail"),
-     Item(None, frozenset(), "personal", "Private"),
-     Item("org-a", frozenset({"red", "blue"}), "shared", "Mixed"),
-     Item("org-b", frozenset({"blue"}), "foreign", "Other"),
-     Item("org-a", frozenset({"blue"}), "two", "Demo build")),
+    (FixtureItem("org-a", frozenset({"red"}), "hidden", "Restricted"),
+     FixtureItem("org-a", frozenset({"blue"}), "one", "Demo mail"),
+     FixtureItem(None, frozenset(), "personal", "Private"),
+     FixtureItem("org-a", frozenset({"red", "blue"}), "shared", "Mixed"),
+     FixtureItem("org-b", frozenset({"blue"}), "foreign", "Other"),
+     FixtureItem("org-a", frozenset({"blue"}), "two", "Demo build")),
 )
 
 

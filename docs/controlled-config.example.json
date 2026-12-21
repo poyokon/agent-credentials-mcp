@@ -1,0 +1,15 @@
+{
+  "subject": "fixture-reader",
+  "policy_path": "/example/admin/policy.json",
+  "runtime_root": "/example/private/sessions",
+  "backend": "bitwarden-cli",
+  "server_url": "https://vault.invalid",
+  "account": "reader@vault.invalid",
+  "keychain_service": "fixture-service",
+  "keychain_account": "fixture-account",
+  "keychain_path": "/example/private/fixture.keychain-db",
+  "bw_bin": "/example/bin/bw",
+  "security_bin": "/example/bin/security",
+  "timeout": 30,
+  "cleanup_timeout": 3
+}
