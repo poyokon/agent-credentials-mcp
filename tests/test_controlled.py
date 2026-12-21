@@ -3,7 +3,6 @@ import os
 import signal
 import subprocess
 import sys
-import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -22,18 +21,7 @@ FULL = ["config", "keychain", "login", "status", "sync", "post",
 
 class Controlled(wire.WireHarness):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir=self.root)
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
-        self.controlled = self.bin.with_name("credentials-mcp-controlled")
-        self.sessions = self.root / "sessions"
-        self.sessions.mkdir(mode=0o700)
-        self.sentinel = self.root / "fake-default"
-        self.sentinel.write_text(wire.MARK)
-        self.caller = dict(self.env, BW_SESSION=wire.MARK, BW_RO_PASSWORD=wire.MARK,
-                           BITWARDENCLI_APPDATA_DIR=str(self.sentinel),
-                           CREDENTIALS_BACKEND="bitwarden-cli", PASEO_AGENT_ID="attacker",
-                           CREDENTIALS_POLICY=wire.MARK, EXTRA=wire.MARK)
+        super().setUp()
         self.fault = self.root / "fault"
         self.fault.write_text("")
         self.log = self.root / "events"
@@ -43,13 +31,7 @@ class Controlled(wire.WireHarness):
             script = self.root / name
             script.write_text(f"#!{sys.executable} -I\n" + source)
             script.chmod(0o700)
-        self.policy = self.root / "policy"
-        self.row = dict(wire.BASE, subject="reader",
-                        actions=[k.removeprefix("credentials_") for k in wire.CASES])
-        self.policy.write_text(json.dumps([self.row]))
-        self.path = self.root / "config"
-        self.config = dict(subject="reader", policy_path=str(self.policy),
-                           runtime_root=str(self.sessions), backend="bitwarden-cli",
+        self.config.update(backend="bitwarden-cli",
                            server_url="https://vault.invalid", account="reader@vault.invalid",
                            keychain_service="fixture", keychain_account="reader",
                            security_bin=str(self.root / "security"), bw_bin=str(self.root / "bw"),
@@ -73,13 +55,19 @@ class Controlled(wire.WireHarness):
             load(str(self.path))
 
     def test_startup_arguments_and_safe_errors(self):
-        for cmd, args in ((self.controlled, []), (self.controlled, ["--config", "config"]),
-                          (self.controlled, ["--config", str(self.path), wire.MARK]),
-                          (self.controlled, ["--config", str(self.root / wire.MARK)]),
-                          (self.bin, ["--config", str(self.path)]), (self.bin, ["--help"])):
-            result = subprocess.run([cmd, *args], cwd=self.root, env=self.caller,
-                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=4)
-            self.assertEqual((result.returncode, result.stdout, result.stderr), (2, b"", b""))
+        self.caller["CREDENTIALS_POLICY"] = str(self.path)
+        invalid = self.root / "invalid"
+        invalid.write_text('{"subject":"bad",' + json.dumps(self.config)[1:])
+        for cmd in ([self.bin], self.module):
+            for args in ([], ["--help"], ["--config"], ["--config", "config"],
+                         ["--config", self.path, wire.MARK], ["--config", self.root / wire.MARK],
+                         ["--config", invalid], ["--policy", self.path]):
+                with self.subTest(cmd=cmd, args=args):
+                    result = subprocess.run([*cmd, *args], cwd=self.root, env=self.caller,
+                                            stdin=subprocess.DEVNULL, capture_output=True, timeout=4)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (2, b"", b""))
+        self.assertFalse(self.events())
 
     def test_paths_and_modes(self):
         load(str(self.path))
@@ -134,9 +122,9 @@ class Controlled(wire.WireHarness):
             load(str(self.path))
 
     @contextmanager
-    def running(self, default=False):
+    def running(self, module=False):
         self.path.write_text(json.dumps(self.config))
-        cmd = [self.bin] if default else [self.controlled, "--config", self.path]
+        cmd = [*(self.module if module else [self.bin]), "--config", self.path]
         self.proc = subprocess.Popen(cmd, cwd=self.root, env=self.caller, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         try:
@@ -158,9 +146,9 @@ class Controlled(wire.WireHarness):
 
     def test_defaults_and_frozen_policy(self):
         self.caller["CREDENTIALS_POLICY"] = str(self.path)
-        with self.running(default=True):
-            self.assertEqual(self.data("status")["backend"], "mock")
         self.config = dict(subject="reader", policy_path=str(self.policy))
+        with self.running(module=True):
+            self.assertEqual(self.data("status")["backend"], "mock")
         self.policy.write_text(json.dumps([dict(self.row, actions=["status"])]))
         with self.running():
             self.policy.write_text(json.dumps([self.row]))

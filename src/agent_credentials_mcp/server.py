@@ -4,7 +4,7 @@ import json
 import signal
 import sys
 
-from .service import Service, TOOLS, preview_grants
+from .service import TOOLS
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LIMIT = 65536
@@ -137,16 +137,3 @@ def serve(service):
     except Exception:
         return 1
     return 0
-
-
-def main():
-    if len(sys.argv) != 1:
-        return 2
-    try:
-        return serve(Service("fixture-reader", preview_grants()))
-    except Exception:
-        return 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())

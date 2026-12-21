@@ -1,1 +1,1 @@
-"""Read-only credential metadata, offline by default."""
+"""Read-only credential metadata over MCP stdio."""

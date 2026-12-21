@@ -1,4 +1,4 @@
-"""Administrator-supplied launch configuration. Never used by the default entry point."""
+"""Bind a single subject, policy and backend before accepting MCP requests."""
 import json
 import os
 import re
@@ -6,7 +6,7 @@ import stat
 import sys
 from pathlib import Path
 
-from .backend import Preview
+from .backend import MockBackend
 from .bitwarden import Bitwarden
 from .projection import validate_server
 from .server import serve, unique
@@ -98,7 +98,7 @@ def load(path):
     cleanup = seconds(config.get("cleanup_timeout", 3), 10)
     backend = config.get("backend", "mock")
     if backend == "mock" and config.keys() <= COMMON:
-        adapter = Preview(root=root, timeout=timeout)
+        adapter = MockBackend(root=root, timeout=timeout)
     elif backend == "bitwarden-cli" and config.keys() <= COMMON | CLI:
         adapter = Bitwarden(
             **{key: selector(config[key]) for key in SELECTORS},
@@ -121,7 +121,3 @@ def main():
     except Exception:
         return 2
     return serve(service)
-
-
-if __name__ == "__main__":
-    sys.exit(main())

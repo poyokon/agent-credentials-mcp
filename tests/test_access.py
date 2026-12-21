@@ -10,11 +10,11 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from agent_credentials_mcp.backend import CANARY, EXPECTED, FIXTURE, SELECTOR, FakeCLI, Preview
-from agent_credentials_mcp.service import Service, preview_grants
+from agent_credentials_mcp.backend import CANARY, EXPECTED, FIXTURE, SELECTOR, FakeCLI, MockBackend
+from agent_credentials_mcp.service import DESCRIPTIONS, Service
 
 SCOPE = {"organization_id": "org-a", "collection_id": "blue"}
-SUBJECT = "fixture-reader"
+SUBJECT = "reader"
 
 
 class Access(unittest.IsolatedAsyncioTestCase):
@@ -23,8 +23,9 @@ class Access(unittest.IsolatedAsyncioTestCase):
         capture = redirect_stderr(self.log)
         capture.__enter__()
         self.addCleanup(capture.__exit__, None, None, None)
-        self.grants = preview_grants()
-        self.service = Service(SUBJECT, self.grants)
+        self.grants = frozenset((SUBJECT, SCOPE["organization_id"], SCOPE["collection_id"], op)
+                                for op in DESCRIPTIONS)
+        self.service = Service(SUBJECT, self.grants, MockBackend())
 
     def tearDown(self):
         for line in self.log.getvalue().splitlines():
@@ -37,15 +38,17 @@ class Access(unittest.IsolatedAsyncioTestCase):
         return await self.service.call("credentials_" + op, {**SCOPE, **fields})
 
     async def test_default_deny_and_real_gate(self):
-        for service in (Service(), Service(None, self.grants), Service("other", self.grants),
-                        Service(SUBJECT)):
+        for subject, grants in ((None, ()), (None, self.grants), ("other", self.grants),
+                                (SUBJECT, ())):
+            service = Service(subject, grants, MockBackend())
             self.assertIsNone(await service.call("credentials_status", SCOPE))
         with self.assertRaises(PermissionError):
-            Preview(backend="real")
+            MockBackend(backend="real")
 
     async def test_action_grants_independent(self):
         for missing in ("get_metadata", "check_access"):
-            self.service = Service(SUBJECT, (g for g in self.grants if g[-1] != missing))
+            grants = (g for g in self.grants if g[-1] != missing)
+            self.service = Service(SUBJECT, grants, MockBackend())
             self.assertIsNone(await self.call("check_access", action="get_metadata", item_id="one"))
             self.assertIsNotNone(await self.call("search"))
             self.assertEqual(await self.call("get_metadata", item_id="one") is None,
@@ -119,7 +122,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
                         raise RuntimeError(CANARY)
 
             with self.subTest(fault=fault):
-                self.service = Service(SUBJECT, self.grants, Preview(
+                self.service = Service(SUBJECT, self.grants, MockBackend(
                     factory=Probe, timeout=0.05 if fault == "timeout" else 2))
                 task = asyncio.create_task(self.call("search"))
                 if fault == "cancel":
@@ -147,7 +150,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
             return cli
 
         with tempfile.TemporaryDirectory() as root:
-            backend = Preview(factory=factory, root=root)
+            backend = MockBackend(factory=factory, root=root)
             with patch.object(backend.keychain, "read", return_value=CANARY) as read:
                 await asyncio.gather(*(backend.snapshot() for _ in range(8)))
                 self.assertTrue(all(c.args == (SELECTOR,) for c in read.call_args_list))
@@ -172,7 +175,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
                 reads.append(self.env["HOME"])
                 return FIXTURE
 
-        self.service = Service(SUBJECT, self.grants, Preview(factory=Flaky))
+        self.service = Service(SUBJECT, self.grants, MockBackend(factory=Flaky))
         self.assertIsNotNone(await self.call("search"))
         self.assertIsNone(await self.call("search"))
         self.assertEqual(len(reads), 1)
@@ -180,7 +183,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(set(reads)), 2)
 
     async def test_keychain_rejection_before_login(self):
-        backend = Preview()
+        backend = MockBackend()
         self.service = Service(SUBJECT, self.grants, backend)
         with patch.object(backend.keychain, "read", side_effect=RuntimeError(CANARY)), \
                 patch.object(FakeCLI, "login") as login, patch.object(FakeCLI, "logout") as logout:

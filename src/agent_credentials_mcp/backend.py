@@ -1,4 +1,4 @@
-"""Closed Preview boundary. No shell, external CLI, keychain or network."""
+"""Shared snapshot types and an in-memory mock backend."""
 import asyncio
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -107,7 +107,7 @@ class FakeCLI:
         self.active = self.fresh = False
 
 
-class Preview:
+class MockBackend:
     def __init__(self, *, backend="mock", keychain=None, factory=FakeCLI,
                  root=None, timeout=3):
         if backend != "mock":
@@ -126,7 +126,7 @@ class Preview:
         return await cli.read()
 
     async def snapshot(self):
-        with TemporaryDirectory(prefix="credential-preview-", dir=self.root) as home:
+        with TemporaryDirectory(prefix="credential-mock-", dir=self.root) as home:
             path = Path(home)
             path.chmod(0o700)
             env = dict.fromkeys(("HOME", "TMPDIR", "BITWARDENCLI_APPDATA_DIR"), home)

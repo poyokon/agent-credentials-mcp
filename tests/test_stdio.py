@@ -1,10 +1,12 @@
 import json
 import os
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from importlib.metadata import distributions
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,29 +27,45 @@ class WireHarness(unittest.TestCase):
     def setUpClass(cls):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
-        cls.root = Path(tmp.name)
+        cls.root = Path(tmp.name).resolve()
         cls.env = {"HOME": tmp.name, "TMPDIR": tmp.name, "PATH": os.defpath,
-                   "UV_PROJECT_ENVIRONMENT": str(cls.root / "venv")}
-        import shutil
+                   "UV_PROJECT_ENVIRONMENT": str(cls.root / ".venv")}
         uv = shutil.which("uv")
         if not uv:
             raise RuntimeError("uv required for offline package check")
         subprocess.run([uv, "--no-config", "--offline", "--no-cache", "sync", "--locked",
                         "--no-editable", "--no-python-downloads", "--python", sys.executable],
                        cwd=ROOT, env=cls.env, check=True, timeout=30)
-        cls.bin = cls.root / "venv" / "bin" / "credentials-mcp"
+        cls.bin = cls.root / ".venv" / "bin" / "agent-credentials-mcp"
+        cls.module = [cls.bin.with_name("python"), "-I", "-B", "-m", "agent_credentials_mcp"]
 
-    def start(self, slow=False, fail=False):
-        state = self.root / "fake-default"
-        state.write_text(MARK)
-        env = dict(self.env, BW_SESSION=MARK, BITWARDENCLI_APPDATA_DIR=str(state),
-                   PASEO_AGENT_ID=MARK, CREDENTIALS_BACKEND="real", CREDENTIALS_POLICY=MARK)
-        cmd = [str(self.bin)]
-        if slow or fail:
-            cmd = [str(self.bin.with_name("python")), "-I", "-B", str(ROOT / "tests" / "slow.py")]
-            if fail:
-                cmd.append("fail")
-        self.proc = subprocess.Popen(cmd, cwd=self.root, env=env, stdin=subprocess.PIPE,
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=self.root)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.sessions = self.root / "sessions"
+        self.sessions.mkdir(mode=0o700)
+        self.sentinel = self.root / "fake-default"
+        self.sentinel.write_text(MARK)
+        self.caller = dict(self.env, BW_SESSION=MARK, BW_RO_PASSWORD=MARK,
+                           BITWARDENCLI_APPDATA_DIR=str(self.sentinel),
+                           CREDENTIALS_BACKEND="bitwarden-cli", CREDENTIALS_SUBJECT="attacker",
+                           CREDENTIALS_POLICY=MARK, EXTRA=MARK)
+        self.policy = self.root / "policy"
+        self.row = dict(BASE, subject="reader",
+                        actions=[k.removeprefix("credentials_") for k in CASES])
+        self.policy.write_text(json.dumps([self.row]))
+        self.path = self.root / "config"
+        self.config = dict(subject="reader", policy_path=str(self.policy),
+                           runtime_root=str(self.sessions), backend="mock")
+
+    def start(self, fault=None):
+        self.path.write_text(json.dumps(self.config))
+        cmd = [self.bin]
+        if fault:
+            cmd = [self.bin.with_name("python"), "-I", "-B", ROOT / "tests" / "slow.py", fault]
+        cmd.extend(["--config", self.path])
+        self.proc = subprocess.Popen(cmd, cwd=self.root, env=self.caller, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
         self.addCleanup(self.close)
         self.assertIn("error", self.rpc("tools/list"))
@@ -74,8 +92,8 @@ class WireHarness(unittest.TestCase):
         self.assertNotIn(MARK.encode(), err)
         for line in err.splitlines():
             self.assertEqual(set(json.loads(line)), {"action", "outcome"})
-        self.assertEqual((self.root / "fake-default").read_text(), MARK)
-        self.assertEqual(list(self.root.glob("credential-preview-*")), [])
+        self.assertEqual(self.sentinel.read_text(), MARK)
+        self.assertEqual(list(self.sessions.iterdir()), [])
 
     def send(self, method, params, key=7):
         msg = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -107,6 +125,16 @@ class WireHarness(unittest.TestCase):
 
 
 class Wire(WireHarness):
+    def test_installed_entry_point(self):
+        self.assertTrue(self.bin.is_file() and os.access(self.bin, os.X_OK))
+        for name in ("credentials-mcp", "credentials-mcp-controlled"):
+            self.assertFalse(os.path.lexists(self.bin.with_name(name)))
+        site, = (self.bin.parents[1] / "lib").glob("python*/site-packages")
+        dist, = distributions(name="agent-credentials-mcp", path=[str(site)])
+        self.assertEqual([(e.group, e.name, e.value) for e in dist.entry_points], [
+            ("console_scripts", "agent-credentials-mcp", "agent_credentials_mcp.launcher:main")])
+        self.assertEqual(list((site / "agent_credentials_mcp").glob("*.json")), [])
+
     def test_installed_tools(self):
         self.start()
         tools = self.rpc("tools/list")["result"]["tools"]
@@ -146,31 +174,31 @@ class Wire(WireHarness):
         self.assertEqual(self.rpc("ping")["result"], {})
 
     def test_cancel(self):
-        self.start(slow=True)
+        self.start("wait")
         self.begin_slow()
         self.send("notifications/cancelled", {"requestId": 8, "reason": MARK}, None)
         self.assertEqual(self.receive(self.proc.stderr)["outcome"], "cancelled")
         self.assertEqual(self.rpc("ping")["result"], {})
 
     def test_backend_error_redacted_on_wire(self):
-        self.start(fail=True)
+        self.start("fail")
         self.assertEqual(self.call("credentials_search"), self.denied())
         self.assertEqual(self.receive(self.proc.stderr), {"action": "search", "outcome": "denied"})
-        self.assertEqual(list(self.root.glob("credential-preview-*")), [])
+        self.assertEqual(list(self.sessions.iterdir()), [])
 
     def begin_slow(self):
         self.send("tools/call", {"name": "credentials_sync", "arguments": BASE}, 8)
         self.assertEqual(self.receive(self.proc.stderr), {"phase": "waiting"})
-        self.assertEqual(len(list(self.root.glob("credential-preview-*"))), 1)
+        self.assertEqual(len(list(self.sessions.iterdir())), 1)
 
     def test_terminate(self):
-        self.start(slow=True)
+        self.start("wait")
         self.begin_slow()
         self.proc.terminate()
         self.assertEqual(self.receive(self.proc.stderr)["outcome"], "cancelled")
 
     def test_eof(self):
-        self.start(slow=True)
+        self.start("wait")
         self.begin_slow()
         self.proc.stdin.close()
         self.assertEqual(self.receive(self.proc.stderr)["outcome"], "cancelled")
