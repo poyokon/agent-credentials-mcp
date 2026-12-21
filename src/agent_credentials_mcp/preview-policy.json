@@ -1,8 +1,0 @@
-[
-  {
-    "subject": "fixture-reader",
-    "organization_id": "org-a",
-    "collection_id": "blue",
-    "actions": ["status", "sync", "list_collections", "search", "get_metadata", "check_access"]
-  }
-]

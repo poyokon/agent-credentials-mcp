@@ -3,11 +3,8 @@ import asyncio
 import json
 import re
 import sys
-from dataclasses import dataclass, field
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Optional
-
-from .backend import Preview
 
 PREFIX = "credentials_"
 DESCRIPTIONS = {
@@ -65,12 +62,6 @@ def validate(action, args):
         raise ValueError
 
 
-def preview_grants():
-    rows = json.loads(Path(__file__).with_name("preview-policy.json").read_bytes())
-    return frozenset((row["subject"], row["organization_id"], row["collection_id"], action)
-                     for row in rows for action in row["actions"] if action in DESCRIPTIONS)
-
-
 def project(snapshot, org, collection, action, target, args):
     match, = (c for c in snapshot.collections if (c.org, c.key) == (org, collection))
     if target == "get_metadata" or action == "search":
@@ -108,9 +99,9 @@ def audit(action, outcome):
 
 @dataclass(frozen=True, repr=False)
 class Service:
-    subject: Optional[str] = None
-    grants: frozenset = frozenset()
-    backend: object = field(default_factory=Preview)
+    subject: Optional[str]
+    grants: frozenset
+    backend: object
 
     def __post_init__(self):
         object.__setattr__(self, "grants", frozenset(self.grants))
