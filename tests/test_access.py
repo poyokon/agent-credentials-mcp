@@ -10,7 +10,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from agent_credentials_mcp.backend import CANARY, EXPECTED, FIXTURE, SELECTOR, FakeCLI, MockBackend
+from agent_credentials_mcp.backend import (
+    CANARY, Collection, EXPECTED, FIXTURE, FixtureItem, SELECTOR, FakeCLI, MockBackend, Snapshot,
+)
 from agent_credentials_mcp.service import DESCRIPTIONS, Service
 
 SCOPE = {"organization_id": "org-a", "collection_id": "blue"}
@@ -69,6 +71,23 @@ class Access(unittest.IsolatedAsyncioTestCase):
             wrong = {} if fields else {"item_id": "one"}
             self.assertIsNone(await self.call("check_access", action=action, **wrong))
             self.assertIsNone(await self.call("check_access", action=action, item_id="shared"))
+
+    async def test_missing_revision_date_rejected(self):
+        broken = Snapshot(
+            (Collection("org-a", "blue", "Demo"),),
+            (FixtureItem("org-a", frozenset({"blue"}), "none-rev", "No rev", revision_date=None),
+             FixtureItem("org-a", frozenset({"blue"}), "blank-rev", "Blank rev", revision_date="   ")),
+        )
+
+        class BrokenCLI(FakeCLI):
+            async def read(self):
+                return broken
+
+        self.service = Service(SUBJECT, self.grants, MockBackend(factory=BrokenCLI))
+        for item_id in ("none-rev", "blank-rev"):
+            self.assertIsNone(await self.call("get_metadata", item_id=item_id))
+            for action in ("get_metadata", "update", "rotate_password", "delete"):
+                self.assertIsNone(await self.call("check_access", action=action, item_id=item_id))
 
     async def test_scope_and_oracles(self):
         for key in ("foreign", "personal", "hidden", "shared", "absent"):

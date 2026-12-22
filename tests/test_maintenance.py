@@ -22,7 +22,7 @@ WRITES = ("create", "update", "rotate_password", "delete")
 class Contracts(unittest.TestCase):
     def test_invalid(self):
         for key, values in {
-            "username": ["", "a\n", "\0", "界" * 171, None],
+            "username": ["", "   ", "a\n", "\0", "界" * 171, None],
             "password": ["", "\0", "界" * 1366, None],
             "notes": ["\0", "界" * 2731, None],
             "name": [" " * 3, "x" * 129, None],
@@ -39,7 +39,7 @@ class Contracts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate("create", {**wire.BASE, **CREATE, "uris": [uri]})
         for op in WRITES[1:]:
-            for rev in ("", None, 1):
+            for rev in ("", "   ", None, 1):
                 with self.assertRaises(ValueError):
                     validate(op, {**wire.BASE, **TARGET, "expected_revision_date": rev})
         for changes in ({}, dict(password="x"), dict(username=None), dict(name=None)):
@@ -135,4 +135,21 @@ class Maintenance(wire.WireHarness):
             self.assertEqual(self.call("credentials_create", **{**CREATE, **changes}), conflict)
         self.assertEqual(self.call("credentials_update", **TARGET, username=CREATE["username"]),
                          conflict)
+        self.assertEqual(self.call("credentials_update", item_id="one",
+                                   expected_revision_date="   ", name="Blank rev"), self.denied())
         self.assertEqual(self.data("get_metadata", item_id="one")["revision_date"], REV)
+
+    def test_partial_write_grant(self):
+        self.policy.write_text(json.dumps([dict(
+            self.row, actions=self.row["actions"] + ["rotate_password"])]))
+        self.start()
+        names = {t["name"] for t in self.rpc("tools/list")["result"]["tools"]}
+        self.assertEqual(names, set(wire.CASES) | {"credentials_rotate_password"})
+        rotated = self.data("rotate_password", **TARGET, generate=True)
+        self.assertEqual(rotated["status"], "rotated")
+        self.assertEqual(self.call("credentials_rotate_password", collection_id="red",
+                                   item_id="hidden", expected_revision_date=REV, generate=True),
+                         self.denied())
+        self.assertEqual(self.call("credentials_create", **CREATE), self.denied())
+        self.assertEqual(self.call("credentials_update", **TARGET, name="Nope"), self.denied())
+        self.assertEqual(self.call("credentials_delete", **TARGET), self.denied())

@@ -35,7 +35,7 @@ agent-credentials-mcp --config /example/admin/config.json
 最后四项默认关闭，旧策略无需修改。只列出主体至少有一项对应授权的写工具，调用时仍按集合核验。仅支持独占集合的活动登录条目。mock 的修改仅在当前进程有效。
 
 1. 对已有条目先调用 `credentials_get_metadata`，把最新 `revision_date` 原样传给 `expected_revision_date`。成功后使用新版本。创建和更新返回 status、item_id、label、revision_date、has_password、has_totp、has_notes 和 uri_hosts。
-2. name 为 1–128 个字符，不能全为空白。username 为 1–512 个可打印 UTF-8 字节，password 为 1–4096 字节，notes 最多 8192 字节，均禁止 NUL。uris 最多 10 个 HTTP(S) URL，每个最多 512 字符，可含路径，禁止用户信息、查询、片段、控制字符及反斜杠。保存时使用 match=5（永不匹配）。
+2. name 为 1–128 个字符，不能全为空白。username 为 1–512 个非空白可打印 UTF-8 字节，password 为 1–4096 字节，notes 最多 8192 字节，均禁止 NUL。uris 最多 10 个 HTTP(S) URL，每个最多 512 字符，可含路径，禁止用户信息、查询、片段、控制字符及反斜杠。保存时使用 match=5（永不匹配）。
 3. 更新时省略字段即保留，notes 和 uris 可传 null 清空。禁止更改密码或移动条目。轮换时只有 generate=true 可指定 length（整数 16–128，默认 32）和 uppercase、lowercase、digits、symbols（布尔值，默认全开）。至少启用一类，安全随机生成的密码包含每个启用类别的字符。任何模式均不返回密码。
 
 结果在 MCP 的 `content[0].text` 中，成功为 JSON 文本。失败时 `isError=true`。Unavailable 不区分权限、目标和参数错误。Conflict 表示重复，StaleRevision 需重读版本并重新确认操作，Uncertain 表示写入可能已生效，应先人工核验，禁止自动重试。详见[安全边界](docs/security.md)。

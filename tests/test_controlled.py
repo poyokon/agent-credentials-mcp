@@ -259,10 +259,15 @@ class Controlled(wire.WireHarness):
             self.assertEqual(len(second["login"]["password"]), 32)
             first["login"]["password"] = second["login"]["password"]
             self.assertEqual(dict(first, revisionDate=rotated["revision_date"]), second)
-            created = self.data("create", name="Created", username=wire.MARK, password=wire.MARK)
+            created = self.data("create", name="Created", username=wire.MARK, password=wire.MARK,
+                                notes="")
             self.assertEqual(created["status"], "created")
+            self.assertFalse(created["has_notes"])
             key = created["item_id"]
             self.assertEqual(self.stored(key)["collectionIds"], ["blue"])
+            self.assertEqual(self.stored(key)["fields"], [])
+            self.assertEqual(self.stored(key)["attachments"], [])
+            self.assertIsNone(self.stored(key)["notes"])
             deleted = self.data("delete", item_id=key, expected_revision_date=created["revision_date"])
             self.assertEqual(deleted, dict(item_id=key, status="trashed"))
             self.assertTrue(self.stored(key)["deletedDate"])
@@ -344,6 +349,8 @@ class Controlled(wire.WireHarness):
                         self.send("notifications/cancelled", {"requestId": 8}, None)
                 result = self.receive(self.proc.stdout)["result"]
                 self.assertEqual(result, dict(isError=True, content=[dict(type="text", text="Uncertain")]))
+                self.assertEqual(self.receive(self.proc.stderr),
+                                 dict(action=name.removeprefix("credentials_"), outcome="uncertain"))
                 self.assertEqual(self.stages().count("edit") + self.stages().count("delete"), 1)
                 self.assertFalse(list(self.sessions.iterdir()))
                 for _, _, pid in self.events():

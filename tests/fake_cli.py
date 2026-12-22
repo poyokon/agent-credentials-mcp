@@ -144,11 +144,15 @@ elif stage in ("create", "edit", "delete"):
         row = json.loads(base64.b64decode(sys.stdin.buffer.read().strip(), validate=True))
         if stage == "create":
             row["id"] = "new-" + str(len(rows))
+            row.setdefault("fields", [])
+            row.setdefault("attachments", [])
             rows.append(row)
         else:
             assert row["id"] == args[-1]
             index, = (i for i, r in enumerate(rows) if r["id"] == row["id"])
             rows[index] = row
+        if row.get("notes") == "":
+            row["notes"] = None
         row["revisionDate"] = str(time.time_ns())
         print(json.dumps(row))
     (root / "submitted").touch()

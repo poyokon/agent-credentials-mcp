@@ -31,7 +31,9 @@ def validate_fields(action, args):
         value = args.get(key)
         if value is not None and ("\0" in value or len(value.encode()) > limit):
             raise ValueError
-    if "username" in args and not args["username"].isprintable():
+    if "username" in args and (not args["username"].strip() or not args["username"].isprintable()):
+        raise ValueError
+    if "expected_revision_date" in args and not args["expected_revision_date"].strip():
         raise ValueError
     if "name" in args:
         args["name"].encode()

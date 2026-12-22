@@ -39,13 +39,14 @@ TEXT = {"type": "string", "minLength": 1}
 PASSWORD = {**TEXT, "maxLength": 4096, "description": "1–4096 UTF-8 bytes, no NUL."}
 FIELDS = {
     "name": {**TEXT, "maxLength": 128, "pattern": r"\S"},
-    "username": {**TEXT, "maxLength": 512, "description": "Printable, up to 512 UTF-8 bytes."},
+    "username": {**TEXT, "maxLength": 512, "pattern": r"\S",
+                 "description": "Non-blank printable, up to 512 UTF-8 bytes."},
     "notes": {"type": "string", "maxLength": 8192, "description": "Up to 8192 UTF-8 bytes."},
     "uris": {"type": "array", "maxItems": 10,
              "items": {"type": "string", "maxLength": 512, "format": "uri",
                        "description": "HTTP(S) without userinfo, query or fragment."}},
 }
-VERSIONED = {"item_id": ID, "expected_revision_date": TEXT}
+VERSIONED = {"item_id": ID, "expected_revision_date": {**TEXT, "pattern": r"\S"}}
 EXTRA = {
     "create": {**FIELDS, "password": PASSWORD},
     "update": {**VERSIONED, **FIELDS,
@@ -147,9 +148,9 @@ def project(snapshot, org, collection, action, target, args):
             item, = (row for row in visible if row.key == args["item_id"])
             if target in WRITES and not item.is_login:
                 raise PermissionError
+            if not isinstance(item.revision_date, str) or not item.revision_date.strip():
+                raise ValueError
             if action == "get_metadata":
-                if not isinstance(item.revision_date, str) or not item.revision_date.strip():
-                    raise ValueError
                 result = {"item_id": item.key, "label": item.label,
                           "revision_date": item.revision_date}
                 details = item.metadata

@@ -252,8 +252,12 @@ class Mutation:
         if (not projection.exclusive(row, self.args) or not projection.is_login(row)
                 or row.get("revisionDate") != self.revision):
             raise ValueError
-        for key in ("name", "notes", "fields", "attachments"):
-            if self.expected.get(key) != row.get(key):
+        if self.expected.get("name") != row.get("name"):
+            raise ValueError
+        if (self.expected.get("notes") or None) != (row.get("notes") or None):
+            raise ValueError
+        for key in ("fields", "attachments"):
+            if (self.expected.get(key) or []) != (row.get(key) or []):
                 raise ValueError
         before, after = self.expected["login"], row["login"]
         for key in ("password", "username", "totp"):
