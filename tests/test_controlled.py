@@ -179,7 +179,8 @@ class Controlled(wire.WireHarness):
             self.assertEqual(self.data("search", limit=1, offset=1), dict(
                 items=[dict(item_id="two", label="Demo build")], total=2, next_offset=None))
             self.assertEqual(self.data("get_metadata", item_id="one"), dict(
-                item_id="one", label="Demo mail", has_password=True, has_notes=True,
+                item_id="one", label="Demo mail", revision_date="2026-01-01T00:00:00Z",
+                has_password=True, has_notes=True,
                 has_totp=True, uri_hosts=["http://a.invalid", "https://[::1]:123",
                                          "https://host.invalid:443"]))
             self.assertEqual(self.data("check_access", action="get_metadata", item_id="one"),
@@ -226,6 +227,135 @@ class Controlled(wire.WireHarness):
         for home, stage, _ in self.events():
             groups.setdefault(home, []).append(stage)
         self.assertEqual(list(groups.values()), [FULL] * 3)
+
+    def enable_writes(self):
+        actions = self.row["actions"] + ["create", "update", "rotate_password", "delete"]
+        self.policy.write_text(json.dumps([dict(self.row, actions=actions)]))
+
+    def stored(self, key):
+        rows = json.loads((self.root / "synthetic.json").read_text())
+        row, = (row for row in rows if row["id"] == key)
+        return row
+
+    def test_verified_writes(self):
+        self.enable_writes()
+        with self.running():
+            current = dict(item_id="one", expected_revision_date="2026-01-01T00:00:00Z")
+            updated = self.data("update", **current, name="Updated", username="new-" + wire.MARK,
+                                uris=["https://a.invalid/" + wire.MARK], notes=None)
+            self.assertEqual(updated["status"], "updated")
+            self.assertEqual(updated["uri_hosts"], ["https://a.invalid"])
+            first = self.stored("one")
+            self.assertEqual(first["login"]["password"], wire.MARK)
+            self.assertEqual(first["login"]["totp"], wire.MARK)
+            self.assertEqual(first["login"]["uris"][0]["match"], 5)
+            self.assertEqual(first["fields"][0]["value"], wire.MARK)
+            self.assertEqual(first["attachments"][0]["data"], wire.MARK)
+            self.assertIsNone(first["notes"])
+            current["expected_revision_date"] = updated["revision_date"]
+            rotated = self.data("rotate_password", **current, generate=True)
+            self.assertTrue(rotated["generated"])
+            second = self.stored("one")
+            self.assertEqual(len(second["login"]["password"]), 32)
+            first["login"]["password"] = second["login"]["password"]
+            self.assertEqual(dict(first, revisionDate=rotated["revision_date"]), second)
+            created = self.data("create", name="Created", username=wire.MARK, password=wire.MARK,
+                                notes="")
+            self.assertEqual(created["status"], "created")
+            self.assertFalse(created["has_notes"])
+            key = created["item_id"]
+            self.assertEqual(self.stored(key)["collectionIds"], ["blue"])
+            self.assertEqual(self.stored(key)["fields"], [])
+            self.assertEqual(self.stored(key)["attachments"], [])
+            self.assertIsNone(self.stored(key)["notes"])
+            deleted = self.data("delete", item_id=key, expected_revision_date=created["revision_date"])
+            self.assertEqual(deleted, dict(item_id=key, status="trashed"))
+            self.assertTrue(self.stored(key)["deletedDate"])
+        full = ["force" if s == "sync" else s for s in FULL]
+        expected = []
+        for command in ("edit", "edit", "create", "delete"):
+            expected.extend(full[:-1] + [command, "logout"] + full)
+        self.assertEqual(self.stages(), expected)
+        self.assertEqual(len({h for h, _, _ in self.events()}), 8)
+
+    def test_write_gate(self):
+        self.enable_writes()
+        with self.running():
+            def update(key):
+                return self.call("credentials_update", item_id=key, expected_revision_date="old",
+                                 name="Demo build")
+
+            self.assertEqual(update("--help"), self.denied())
+            self.assertFalse(self.events())
+            for key in ("personal", "mixed", "none", "deleted", "foreign", "red", "missing", "two"):
+                self.assertEqual(update(key), self.denied())
+            for fault in ("login", "sync", "missing-type", "readOnly", "hidePasswords",
+                          "absent", "ambiguous"):
+                self.fault.write_text(fault)
+                self.assertEqual(update("one"), self.denied())
+                self.assertEqual(self.call("credentials_check_access", item_id="one",
+                                           action="update"), self.denied())
+            self.fault.write_text("")
+            self.assertEqual(update("one")["content"][0]["text"], "StaleRevision")
+            self.assertEqual(self.call("credentials_create", name="Demo mail", username=wire.MARK,
+                                       password=wire.MARK)["content"][0]["text"], "Conflict")
+        self.assertNotIn("edit", self.stages())
+        self.assertNotIn("create", self.stages())
+
+    def test_serial_writes_concurrent_reads(self):
+        self.enable_writes()
+        with self.running():
+            args = dict(wire.BASE, item_id="one", expected_revision_date="2026-01-01T00:00:00Z")
+            for key in (1, 2):
+                self.send("tools/call", dict(name="credentials_update",
+                                             arguments=dict(args, notes=wire.MARK)), key)
+            self.send("tools/call", dict(name="credentials_status", arguments=wire.BASE), 3)
+            replies = [self.receive(self.proc.stdout) for _ in range(3)]
+            by_id = {r["id"]: r["result"] for r in replies}
+            self.assertFalse(by_id[3]["isError"])
+            self.assertEqual(sorted(by_id[k]["isError"] for k in (1, 2)), [False, True])
+            error, = (r for r in by_id.values() if r["isError"])
+            self.assertEqual(error["content"][0]["text"], "StaleRevision")
+        self.assertEqual(self.stages().count("edit"), 1)
+        sessions = {home for home, event, _ in self.events() if event == "force"}
+        self.assertEqual(len(sessions), 3)
+        writes = [event for home, event, _ in self.events() if home in sessions]
+        self.assertEqual([s for s in writes if s in ("config", "logout")], ["config", "logout"] * 3)
+        self.assertLess(self.stages().index("sync"), self.stages().index("edit"))
+
+    def test_uncertain(self):
+        self.enable_writes()
+        for fault in ("edit", "logout", "verify-login", "verify-sync", "verify-logout",
+                      "verify-readOnly", "wrong-value", "wrong-scope", "wrong-version", "lost",
+                      "hang-edit", "hang-logout", "cancel", "cancel-verify"):
+            self.config["timeout"] = 2 if fault == "hang-edit" else 6
+            with self.subTest(fault=fault), self.running():
+                self.log.write_text("")
+                (self.root / "synthetic.json").unlink(missing_ok=True)
+                (self.root / "submitted").unlink(missing_ok=True)
+                mode = {"cancel": "hang-edit", "cancel-verify": "verify-hang-sync"}.get(fault, fault)
+                self.fault.write_text(mode)
+                args = dict(wire.BASE, item_id="one", expected_revision_date="2026-01-01T00:00:00Z")
+                name = "credentials_delete" if fault == "lost" else "credentials_rotate_password"
+                if fault != "lost":
+                    args["generate"] = True
+                self.send("tools/call", dict(name=name, arguments=args), 8)
+                if fault.startswith("cancel"):
+                    end = time.monotonic() + 4
+                    while mode.split("-")[-1] not in self.stages():
+                        self.assertLess(time.monotonic(), end)
+                        time.sleep(0.02)
+                    for _ in range(2):
+                        self.send("notifications/cancelled", {"requestId": 8}, None)
+                result = self.receive(self.proc.stdout)["result"]
+                self.assertEqual(result, dict(isError=True, content=[dict(type="text", text="Uncertain")]))
+                self.assertEqual(self.receive(self.proc.stderr),
+                                 dict(action=name.removeprefix("credentials_"), outcome="uncertain"))
+                self.assertEqual(self.stages().count("edit") + self.stages().count("delete"), 1)
+                self.assertFalse(list(self.sessions.iterdir()))
+                for _, _, pid in self.events():
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
 
     def test_timeout(self):
         self.config["timeout"] = 1

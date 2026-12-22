@@ -1,5 +1,7 @@
 """Shared snapshot types and an in-memory mock backend."""
 import asyncio
+from datetime import datetime, timezone
+from uuid import uuid4
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +17,7 @@ class Collection:
     org: str
     key: str
     name: str
+    writable: bool = True
 
 
 @dataclass(frozen=True)
@@ -32,10 +35,13 @@ class Item:
     key: str
     label: str
     metadata: Optional[LoginMetadata] = None
+    is_login: bool = True
+    revision_date: Optional[str] = None
 
 
 @dataclass(frozen=True)
 class FixtureItem(Item):
+    revision_date: str = "2026-01-01T00:00:00Z"
     password: str = field(default=CANARY, repr=False)
     uri: str = field(default="https://example.invalid/?token=" + CANARY, repr=False)
 
@@ -116,6 +122,38 @@ class MockBackend:
         self.factory = factory
         self.root = root
         self.timeout = timeout
+        self._rows = {}
+
+    async def write(self, action, args):
+        from . import maintenance, projection
+
+        view = await self.snapshot()
+        scope, = (c for c in view.collections if c.org == args["organization_id"]
+                  and c.key == args["collection_id"])
+        if not scope.writable:
+            raise PermissionError
+        rows = []
+        for item in view.items:
+            if item.org != scope.org or item.collections != {scope.key}:
+                continue
+            row = self._rows.get(item.key)
+            if row is None:
+                row = dict(id=item.key, organizationId=item.org, collectionIds=[scope.key],
+                           revisionDate=item.revision_date, name=item.label,
+                           type=1 if item.is_login else 2,
+                           login=dict(username=item.key, password=getattr(item, "password", ""),
+                                      uris=[{"uri": getattr(item, "uri", "")}]))
+            if projection.exclusive(row, args):
+                rows.append(row)
+        row = maintenance.prepare(action, args, rows)
+        if action == "create":
+            row["id"] = uuid4().hex
+        row["revisionDate"] = datetime.now(timezone.utc).isoformat()
+        if action == "delete":
+            row["deletedDate"] = row["revisionDate"]
+        result = maintenance.result(action, args, row)
+        self._rows[row["id"]] = row
+        return result
 
     async def _refresh(self, cli: CLI):
         await cli.login(self.keychain.read(SELECTOR))
@@ -139,7 +177,12 @@ class MockBackend:
                     done, _ = await asyncio.wait({refresh}, timeout=self.timeout)
                     if not done:
                         raise asyncio.TimeoutError
-                    return refresh.result()
+                    view = refresh.result()
+                    if not self._rows:
+                        return view
+                    from .projection import items
+                    original = (i for i in view.items if i.key not in self._rows)
+                    return Snapshot(view.collections, (*original, *items(self._rows.values())))
                 finally:
                     if not refresh.done():
                         refresh.cancel()

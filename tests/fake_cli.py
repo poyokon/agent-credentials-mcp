@@ -1,4 +1,5 @@
 """Copied to the test's private directory under each executable name."""
+import base64
 import json
 import os
 import signal
@@ -11,6 +12,9 @@ binary = Path(__file__)
 root = binary.parent
 home = Path.cwd()
 fault = (root / "fault").read_text()
+store = root / "synthetic.json"
+if fault.startswith("verify-") and (root / "submitted").exists():
+    fault = fault.removeprefix("verify-")
 args = sys.argv[1:]
 mark = "FAKE-SECRET-MARKER"
 account = "reader@vault.invalid"
@@ -27,7 +31,12 @@ commands = {
     "status": ["status"], "post": ["status"], "sync": ["sync"],
     "list-items": ["list", "items"], "list-collections": ["list", "collections"],
     "logout": ["logout"],
+    "create": ["create", "item"],
+    "edit": ["edit", "item", args[-1]],
+    "delete": ["delete", "item", args[-1]],
 }
+if args == ["sync", "--force"]:
+    commands["sync"].append("--force")
 if (root / "ring").exists():
     commands["keychain"].append(str(root / "ring"))
 
@@ -41,6 +50,10 @@ def check():
     assert home.parent == root / "sessions"
     assert stat.S_IMODE(home.stat().st_mode) == 0o700
     assert args == commands[stage] and mark not in str(sys.argv)
+    if stage in ("edit", "delete"):
+        assert not args[-1].startswith("-")
+    if stage in ("create", "edit", "delete"):
+        assert (home / "forced").exists()
     assert os.environ["PATH"] == "/usr/bin:/bin"
     for key in ("HOME", "TMPDIR", "BITWARDENCLI_APPDATA_DIR"):
         assert os.environ[key] == str(home)
@@ -69,7 +82,7 @@ if fault == "hang-" + stage:
     record(stage)
     time.sleep(30)
     sys.exit(4)
-record(stage)
+record("force" if args == ["sync", "--force"] else stage)
 if fault == stage:
     print(mark)
     sys.exit(3)
@@ -86,26 +99,68 @@ elif stage in ("status", "post"):
     }))
 elif stage == "sync":
     (home / "synced").touch()
+    if "--force" in args:
+        (home / "forced").touch()
 elif stage == "list-collections":
-    print(json.dumps([dict(id="blue", name="Demo", organizationId="org-a", extra=mark)]))
+    scope = dict(id="blue", name="Demo", organizationId="org-a", extra=mark,
+                 readOnly=fault == "readOnly", hidePasswords=fault == "hidePasswords")
+    count = {"ambiguous": 2, "absent": 0}.get(fault, 1)
+    print(json.dumps([scope] * count))
 elif stage == "list-items":
     if fault == "malformed":
         print(mark)
         sys.exit()
-    base = dict(organizationId="org-a", collectionIds=["blue"], name="hidden")
+    base = dict(organizationId="org-a", collectionIds=["blue"], name="hidden",
+                revisionDate="2026-01-01T00:00:00Z")
     uris = ["https://user:" + mark + "@Host.invalid:443/path?" + mark + "#" + mark,
             "https://host.invalid:443/other", "http://a.invalid", "https://[::1]:123/q",
             "https://bad.invalid:wrong/" + mark, "https://bad%2F" + mark, mark]
-    print(json.dumps([
+    rows = [
         dict(base, id="personal", organizationId=None),
         dict(base, id="mixed", collectionIds=["blue", "red"]),
         dict(base, id="none", collectionIds=[]),
         dict(base, id="deleted", deletedDate=mark),
         dict(base, id="foreign", organizationId="org-b"),
         dict(base, id="red", collectionIds=["red"]),
-        dict(base, id="one", name="Demo mail", collectionIds=["blue", "blue"],
+        dict(base, id="one", type=1, name="Demo mail", collectionIds=["blue", "blue"],
              login=dict(password=mark, totp=mark, username=mark, uris=[dict(uri=u) for u in uris]),
              notes=mark, fields=[dict(name="flag", value=mark)], attachments=[dict(data=mark)],
              card=dict(number=mark), identity=dict(name=mark), sshKey=dict(privateKey=mark)),
-        dict(base, id="two", name="Demo build"),
-    ]))
+        dict(base, id="two", type=2, name="Demo build"),
+    ]
+    if store.exists():
+        rows = json.loads(store.read_text())
+    if fault == "missing-type":
+        rows[-2].pop("type", None)
+    if (home / "forced").exists():
+        (home / "rows").write_text(json.dumps(rows))
+    print(json.dumps(rows))
+elif stage in ("create", "edit", "delete"):
+    rows = json.loads((home / "rows").read_text())
+    if stage == "delete":
+        row, = (r for r in rows if r["id"] == args[-1])
+        row["deletedDate"] = "trashed"
+    else:
+        row = json.loads(base64.b64decode(sys.stdin.buffer.read().strip(), validate=True))
+        if stage == "create":
+            row["id"] = "new-" + str(len(rows))
+            row.setdefault("fields", [])
+            row.setdefault("attachments", [])
+            rows.append(row)
+        else:
+            assert row["id"] == args[-1]
+            index, = (i for i, r in enumerate(rows) if r["id"] == row["id"])
+            rows[index] = row
+        if row.get("notes") == "":
+            row["notes"] = None
+        row["revisionDate"] = str(time.time_ns())
+        print(json.dumps(row))
+    (root / "submitted").touch()
+    if fault == "wrong-value":
+        row["login"]["password"] = "wrong"
+    if fault == "wrong-version":
+        row["revisionDate"] = "unexpected"
+    if fault == "wrong-scope":
+        row["collectionIds"].append("red")
+    if fault != "lost":
+        store.write_text(json.dumps(rows))

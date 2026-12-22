@@ -116,8 +116,8 @@ class WireHarness(unittest.TestCase):
         self.assertEqual(reply["jsonrpc"], "2.0")
         return reply
 
-    def call(self, name, **fields):
-        return self.rpc("tools/call", {"name": name, "arguments": {**BASE, **fields},
+    def call(self, tool, **fields):
+        return self.rpc("tools/call", {"name": tool, "arguments": {**BASE, **fields},
                                        "_meta": {"subject": MARK}})["result"]
 
     def denied(self):
@@ -153,7 +153,8 @@ class Wire(WireHarness):
             elif name.endswith("access"):
                 self.assertEqual(data, {"allowed": True})
             elif name.endswith("metadata"):
-                self.assertEqual(data, {"item_id": "one", "label": "Demo mail"})
+                self.assertEqual(data, {"item_id": "one", "label": "Demo mail",
+                                        "revision_date": "2026-01-01T00:00:00Z"})
             else:
                 self.assertEqual(data["collections"], [{**BASE, "name": "Demo"}])
             for bad in ({"subject": MARK}, {"organization_id": "org-b"},
