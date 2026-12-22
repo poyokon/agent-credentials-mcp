@@ -7,12 +7,13 @@ import sys
 from pathlib import Path
 
 from .backend import MockBackend
+from . import delivery
 from .bitwarden import Bitwarden
 from .projection import validate_server
 from .server import serve, unique
-from .service import DESCRIPTIONS, ID, Service
+from .service import DESCRIPTIONS, ID, ITEM_ACTIONS, Service
 
-COMMON = {"subject", "policy_path", "backend", "runtime_root", "timeout", "cleanup_timeout"}
+COMMON = {"consumers_path", "inputs_path", "subject", "policy_path", "backend", "runtime_root", "timeout", "cleanup_timeout"}
 SELECTORS = {"account", "keychain_account", "keychain_service"}
 CLI = SELECTORS | {"server_url", "keychain_path", "bw_bin", "security_bin"}
 
@@ -38,7 +39,9 @@ def checked(path, kind):
                 raise ValueError
         elif not stat.S_ISREG(mode) or mode & 0o022:
             raise ValueError
-        elif kind == "json":
+        elif kind in ("json", "inputs"):
+            if kind == "inputs" and stat.S_IMODE(mode) != 0o600:
+                raise ValueError
             with open(fd, "rb", closefd=False) as stream:
                 return json.load(stream, object_pairs_hook=unique)
         elif kind == "binary" and not os.access(path, os.X_OK):
@@ -60,7 +63,7 @@ def policy(path, subject):
         raise ValueError
     grants = set()
     for row in rows:
-        if not isinstance(row, dict) or row.keys() != {
+        if not isinstance(row, dict) or row.keys() - {"item_ids"} != {
                 "subject", "organization_id", "collection_id", "actions"}:
             raise ValueError
         org = identifier(row["organization_id"])
@@ -70,7 +73,16 @@ def policy(path, subject):
         for action in row["actions"]:
             if action not in DESCRIPTIONS:
                 raise ValueError
-            grants.add((subject, org, collection, action))
+            grant = (subject, org, collection, action)
+            if "item_ids" not in row:
+                grants.add(grant)
+                continue
+            ids = row["item_ids"]
+            if (action not in ITEM_ACTIONS | {"search", "record_search"}
+                    or not isinstance(ids, list) or not ids):
+                raise ValueError
+            for item in ids:
+                grants.add((*grant, identifier(item)))
     return frozenset(grants)
 
 
@@ -85,6 +97,27 @@ def selector(value):
             or value != value.strip() or not value.isprintable()):
         raise ValueError
     return value
+
+
+def consumers(path, subject, root):
+    data = checked(path, "inputs")
+    if data.keys() != {"ledger", "tickets"}:
+        raise ValueError
+    checked(data["ledger"], "directory")
+    for ticket, entry in data["tickets"].items():
+        identifier(ticket)
+        keys = {"subject", "organization_id", "collection_id", "purpose", "item_id"}
+        extra = {"field"} if entry["action"] == "use_api_key" else set()
+        if (entry.keys() != keys | extra | {"action", "consumer", "expires"}
+                or entry["action"] not in delivery.ACTIONS or entry["subject"] != subject
+                or type(entry["expires"]) is not int):
+            raise ValueError
+        for key in keys:
+            identifier(entry[key])
+        if extra:
+            selector(entry["field"])
+        checked(entry["consumer"], "binary")
+    return dict(data, root=root)
 
 
 def load(path):
@@ -110,7 +143,11 @@ def load(path):
             root=root, timeout=timeout, cleanup_timeout=cleanup)
     else:
         raise ValueError
-    return Service(subject, grants, adapter)
+    inputs = checked(config["inputs_path"], "inputs") if "inputs_path" in config else {}
+    if not isinstance(inputs, dict):
+        raise ValueError
+    uses = consumers(config["consumers_path"], subject, root) if "consumers_path" in config else None
+    return Service(subject, grants, adapter, inputs, uses)
 
 
 def main():

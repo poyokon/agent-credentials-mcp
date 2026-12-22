@@ -19,7 +19,7 @@ FULL = ["config", "keychain", "login", "status", "sync", "post",
         "list-collections", "list-items", "logout"]
 
 
-class Controlled(wire.WireHarness):
+class CliHarness(wire.WireHarness):
     def setUp(self):
         super().setUp()
         self.fault = self.root / "fault"
@@ -49,6 +49,8 @@ class Controlled(wire.WireHarness):
         self.assertEqual(self.sentinel.read_text(), wire.MARK)
         self.assertNotIn("invalid", self.stages())
 
+
+class Controlled(CliHarness):
     def reject(self, **changes):
         self.path.write_text(json.dumps({**self.config, **changes}))
         with self.assertRaises((ValueError, OSError, KeyError, TypeError)):
