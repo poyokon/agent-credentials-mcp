@@ -56,6 +56,20 @@ class Access(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.call("check_access", action="get_metadata"))
         self.assertIsNone(await self.call("check_access", action="search", item_id="one"))
 
+    async def test_maintenance_access(self):
+        for action in ("create", "update", "rotate_password", "delete"):
+            fields = {} if action == "create" else {"item_id": "one"}
+            self.service = Service(SUBJECT, [g for g in self.grants if g[-1] != action],
+                                   MockBackend())
+            self.assertIsNone(await self.call("check_access", action=action, **fields))
+            grant = (SUBJECT, "org-a", "blue", action)
+            self.service = Service(SUBJECT, self.grants | {grant}, MockBackend())
+            self.assertEqual(await self.call("check_access", action=action, **fields),
+                             {"allowed": True})
+            wrong = {} if fields else {"item_id": "one"}
+            self.assertIsNone(await self.call("check_access", action=action, **wrong))
+            self.assertIsNone(await self.call("check_access", action=action, item_id="shared"))
+
     async def test_scope_and_oracles(self):
         for key in ("foreign", "personal", "hidden", "shared", "absent"):
             self.assertIsNone(await self.call("get_metadata", item_id=key))

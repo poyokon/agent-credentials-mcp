@@ -36,6 +36,23 @@ uv --no-config --no-cache --offline sync --locked --no-editable --no-python-down
 - 省略 `backend` 时使用 `mock`，拒绝 CLI 专属字段。使用 [bitwarden-cli 配置示例](config.example.json)时必须指定 HTTPS 的 `server_url`、`account`、`keychain_service`、`keychain_account` 及可执行的 `bw_bin`、`security_bin`。禁止 URL 用户信息、查询和片段。省略 `keychain_path` 时由系统选择钥匙链搜索范围。禁止将密码或会话写入配置。
 - `timeout` 和 `cleanup_timeout` 均为正数秒，默认分别为 30 和 3，上限分别为 120 和 10。后者仅用于 CLI 登出。接入前核对[安全边界](security.md)。
 
+## 按需启用维护
+
+原有只读策略继续生效。四个新动作 `create`、`update`、`rotate_password`、`delete` 各自独立，省略即拒绝。建议只授予实际需要的动作。以下策略适用于上述 mock 配置，允许读版本和轮换，但不能创建、编辑其他字段或删除。
+
+```json
+[
+  {
+    "subject": "reader",
+    "organization_id": "org-a",
+    "collection_id": "blue",
+    "actions": ["check_access", "get_metadata", "rotate_password"]
+  }
+]
+```
+
+先取元数据，再将同一条目的 revision_date 用作 expected_revision_date。CLI 位置参数中的条目 ID 禁止以连字符开头。维护需要可写且允许显示密码的集合。确认所用 CLI 支持 `sync --force`、从标准输入接收 Base64 编码的条目 JSON、返回条目 ID 和 revisionDate。每次成功写入涉及两个独立会话，各自适用 timeout 和 cleanup_timeout，客户端需为排队和清理预留时间。停用请求参数记录及自动重试。
+
 ## 启动与变更
 
 将客户端的 `credentials` 服务指向已安装命令，为每个主体提供独占管道和干净环境。启动方式如下。

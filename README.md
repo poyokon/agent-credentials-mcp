@@ -1,6 +1,6 @@
 # agent-credentials-mcp
 
-通过独占的 MCP stdio 管道查询指定组织和集合的凭据元数据。运行时仅依赖 Python 标准库，无 HTTP 服务。
+通过独占的 MCP stdio 管道查询指定组织和集合的凭据元数据。管理员可按动作单独启用登录条目维护。运行时仅依赖 Python 标准库，无 HTTP 服务。
 
 ```sh
 agent-credentials-mcp --config /example/admin/config.json
@@ -9,7 +9,7 @@ agent-credentials-mcp --config /example/admin/config.json
 管理员为每个进程绑定一个主体和一份外部策略。配置必须使用绝对路径。缺少参数、传入 `--help` 或配置无效时，进程静音退出，退出码为 2。只有显式配置 `bitwarden-cli` 才会调用钥匙链和 CLI。省略后端或指定 `mock` 时只使用合成数据。
 
 - [安装、配置和授权](docs/install.md) · [CLI 配置示例](docs/config.example.json)
-- [安全边界](docs/security.md) · [测试指南](docs/testing.md) · [查询 Skill](skills/credentials/SKILL.md)
+- [安全边界](docs/security.md) · [测试指南](docs/testing.md) · [凭据 Skill](skills/credentials/SKILL.md)
 
 ## 工具
 
@@ -21,9 +21,21 @@ agent-credentials-mcp --config /example/admin/config.json
 | credentials_sync | 无 | 强制同步结果，调用结束后释放会话 |
 | credentials_list_collections | 无 | 仅返回指定集合的 ID 和公开名称 |
 | credentials_search | 可选 query、offset、limit | 按公开标签匹配的条目 ID、标签、可见总数和下一偏移 |
-| credentials_get_metadata | item_id | 条目 ID 和公开标签，CLI 另返回 has_password、has_totp、has_notes、uri_hosts |
-| credentials_check_access | action，仅 get_metadata 还需 item_id | 同时获得检查权限和目标权限才返回 allowed=true |
+| credentials_get_metadata | item_id | 条目 ID、公开标签和 revision_date，可附 has_password、has_totp、has_notes、uri_hosts |
+| credentials_check_access | action，查 get_metadata、update、rotate_password、delete 时必须带 item_id，其他动作禁止带 | 同时获得检查权限和目标权限才返回 allowed=true |
+| credentials_create | name、username、password，可选 uris、notes | created 和公开元数据 |
+| credentials_update | item_id、expected_revision_date，至少一个 name、username、uris、notes | updated 和公开元数据 |
+| credentials_rotate_password | item_id、expected_revision_date，二选一传 password 或 generate=true | rotated、item_id、label、revision_date、has_password、generated |
+| credentials_delete | item_id、expected_revision_date | trashed 和 item_id，仅移入回收站 |
 
 `action` 取目标工具去掉 `credentials_` 后的名称，不能检查自身。搜索忽略大小写，query 最长 128 字符，offset 为 0–100000，limit 为 1–20，默认从 0 取 10 项。每次调用独立授权和同步。搜索授权不授予详情权限。仅展示同组织、未删除、去重后仅属指定集合的条目。`uri_hosts` 只含去重排序的 `scheme://host[:port]`。管理员须保证名称、标签和来源可公开。
 
-调用结果见 MCP 的 `content[0].text`，成功时为 JSON 文本。工具失败统一返回 `isError=true` 和 `Unavailable`。不得由此推断目标存在、权限配置或故障原因。
+## 维护流程
+
+最后四项默认关闭，旧策略无需修改。只列出主体至少有一项对应授权的写工具，调用时仍按集合核验。仅支持独占集合的活动登录条目。mock 的修改仅在当前进程有效。
+
+1. 对已有条目先调用 `credentials_get_metadata`，把最新 `revision_date` 原样传给 `expected_revision_date`。成功后使用新版本。创建和更新返回 status、item_id、label、revision_date、has_password、has_totp、has_notes 和 uri_hosts。
+2. name 为 1–128 个字符，不能全为空白。username 为 1–512 个可打印 UTF-8 字节，password 为 1–4096 字节，notes 最多 8192 字节，均禁止 NUL。uris 最多 10 个 HTTP(S) URL，每个最多 512 字符，可含路径，禁止用户信息、查询、片段、控制字符及反斜杠。保存时使用 match=5（永不匹配）。
+3. 更新时省略字段即保留，notes 和 uris 可传 null 清空。禁止更改密码或移动条目。轮换时只有 generate=true 可指定 length（整数 16–128，默认 32）和 uppercase、lowercase、digits、symbols（布尔值，默认全开）。至少启用一类，安全随机生成的密码包含每个启用类别的字符。任何模式均不返回密码。
+
+结果在 MCP 的 `content[0].text` 中，成功为 JSON 文本。失败时 `isError=true`。Unavailable 不区分权限、目标和参数错误。Conflict 表示重复，StaleRevision 需重读版本并重新确认操作，Uncertain 表示写入可能已生效，应先人工核验，禁止自动重试。详见[安全边界](docs/security.md)。

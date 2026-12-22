@@ -26,6 +26,16 @@ def origin(value):
     return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
 
 
+def validate_uri(value):
+    if (not isinstance(value, str) or len(value) > 512 or not value.isprintable()
+            or "?" in value or "#" in value):
+        raise ValueError
+    origin(value)
+    parts = urlsplit(value)
+    if parts.scheme not in ("http", "https") or parts.username is not None:
+        raise ValueError
+
+
 def validate_server(value):
     origin(value)
     if not value.startswith("https://") or urlsplit(value).username is not None or (
@@ -51,6 +61,13 @@ def public_text(value):
     return value
 
 
+def exclusive(row, args):
+    ids = row.get("collectionIds")
+    return (row.get("organizationId") == args["organization_id"]
+            and row.get("deletedDate") in (None, "")
+            and isinstance(ids, list) and set(ids) == {args["collection_id"]})
+
+
 def items(rows):
     for row in rows:
         org = row.get("organizationId")
@@ -64,12 +81,22 @@ def items(rows):
         metadata = LoginMetadata(bool(login.get("password")), bool(login.get("totp")),
                                  bool(row.get("notes")), hosts(login.get("uris")))
         yield Item(org, frozenset(ids), public_text(row["id"]), public_text(row["name"]),
-                   metadata=metadata)
+                   metadata=metadata, is_login=is_login(row),
+                   revision_date=row.get("revisionDate"))
+
+
+def is_login(row):
+    return (type(row.get("type")) is int and row["type"] == 1
+            and isinstance(row.get("login"), dict))
+
+
+def writable(collection):
+    return all(collection.get(key, False) is False for key in ("readOnly", "hidePasswords"))
 
 
 def snapshot(collections, rows):
     if not isinstance(collections, list) or not isinstance(rows, list):
         raise ValueError
     scopes = tuple(Collection(public_text(c["organizationId"]), public_text(c["id"]),
-                              public_text(c["name"])) for c in collections)
+                              public_text(c["name"]), writable(c)) for c in collections)
     return Snapshot(scopes, tuple(items(rows)), "bitwarden-cli")

@@ -4,7 +4,7 @@ import json
 import signal
 import sys
 
-from .service import TOOLS
+from .service import Failure, TOOLS
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LIMIT = 65536
@@ -39,9 +39,13 @@ class Connection:
 
     async def invoke(self, key, params):
         result = await self.service.call(params["name"], params.get("arguments", {}))
-        text = "Unavailable" if result is None else json.dumps(result)
+        failed = result is None or isinstance(result, Failure)
+        if failed:
+            text = "Unavailable" if result is None else result.value
+        else:
+            text = json.dumps(result)
         emit(key, result={"content": [{"type": "text", "text": text}],
-                          "isError": result is None})
+                          "isError": failed})
 
     def dispatch(self, raw):
         try:
@@ -84,7 +88,7 @@ class Connection:
         if self.state != "ready":
             return error(key, -32600)
         if method == "tools/list":
-            tools = list(TOOLS.values())
+            tools = self.service.tools()
             if getattr(self.service.backend, "open_world", False):
                 tools = [dict(tool, annotations=dict(tool["annotations"], openWorldHint=True))
                          for tool in tools]
