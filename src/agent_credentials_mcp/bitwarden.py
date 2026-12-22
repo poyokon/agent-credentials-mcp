@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from tempfile import TemporaryDirectory
 from typing import Optional
 
-from . import maintenance, projection
+from . import maintenance, projection, records
 from .server import unique
 from .service import ID
 
@@ -29,12 +29,13 @@ async def terminate(process):
     await process.communicate()
 
 
-async def run(env, *argv, capture=True, payload=None, on_spawn=None):
+async def run(env, *argv, capture=True, payload=None, on_spawn=None, silent=False):
     async def start():
         process = await asyncio.create_subprocess_exec(
             *argv, shell=False, start_new_session=True, env=env, cwd=env["HOME"],
             stdin=asyncio.subprocess.PIPE if payload is not None else DEVNULL,
-            stdout=asyncio.subprocess.PIPE if capture else DEVNULL, stderr=DEVNULL)
+            stdout=asyncio.subprocess.PIPE if capture else DEVNULL,
+            stderr=asyncio.subprocess.STDOUT if silent else DEVNULL)
         if on_spawn:
             on_spawn()
         return process
@@ -58,9 +59,13 @@ async def run(env, *argv, capture=True, payload=None, on_spawn=None):
             process.stdin.close()
         if capture:
             while chunk := await process.stdout.read(65536):
+                if silent:
+                    raise ValueError
                 output.extend(chunk)
                 if len(output) > MAX_OUTPUT:
                     raise ValueError
+        if silent:
+            await process.stdin.wait_closed()
         code = await process.wait()
     except BaseException:
         await terminate(process)
@@ -141,7 +146,8 @@ class Bitwarden:
         collections = await self._json(env, "list", "collections")
         if operation:
             operation.check_collection(collections)
-        rows = await self._json(env, "list", "items")
+        trash = isinstance(operation, records.Operation) and operation.trash()
+        rows = await self._json(env, "list", "items", *(["--trash"] if trash else []))
         if operation:
             return await operation.execute(env, self.bw_bin, rows)
         return projection.snapshot(collections, rows)
@@ -160,7 +166,11 @@ class Bitwarden:
         return await self._session(None)
 
     async def write(self, action, args):
-        operation = Mutation(action, args)
+        return await self.perform(Mutation(action, args))
+
+    async def perform(self, operation):
+        if operation.action in records.READS:
+            return await self._session(operation)
         try:
             await self._session(operation)
             return await self._session(operation)
@@ -252,6 +262,13 @@ class Mutation:
         if (not projection.exclusive(row, self.args) or not projection.is_login(row)
                 or row.get("revisionDate") != self.revision):
             raise ValueError
+        expected = dict(self.expected)
+        if self.action == "rotate_password":
+            # The server maintains the history and password timestamp on rotation.
+            expected.pop("passwordHistory", None)
+            expected["login"] = dict(expected["login"])
+            expected["login"].pop("passwordRevisionDate", None)
+        records.verify_fields(expected, row)
         if self.expected.get("name") != row.get("name"):
             raise ValueError
         if (self.expected.get("notes") or None) != (row.get("notes") or None):

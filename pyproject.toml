@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "agent-credentials-mcp"
 version = "0.1.0"
-description = "Read-only credential metadata over MCP stdio"
+description = "Scoped credential management and controlled use over MCP stdio"
 requires-python = ">=3.9"
 dependencies = []
 

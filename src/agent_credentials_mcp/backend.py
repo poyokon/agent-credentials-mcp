@@ -124,6 +124,40 @@ class MockBackend:
         self.timeout = timeout
         self._rows = {}
 
+    async def perform(self, operation):
+        from copy import deepcopy
+        from .records import READS
+
+        view = await self.snapshot()
+        operation.check_collection([dict(id=c.key, organizationId=c.org, readOnly=not c.writable)
+                                    for c in view.collections])
+        rows = list(self._rows.values())
+        for item in view.items:
+            if item.key not in self._rows:
+                rows.append(dict(id=item.key, organizationId=item.org,
+                                 collectionIds=list(item.collections), name=item.label,
+                                 revisionDate=item.revision_date, type=1 if item.is_login else 2,
+                                 login=dict(username=item.key, password=getattr(item, "password", ""),
+                                            uris=[{"uri": getattr(item, "uri", "")}])))
+        result = await operation.prepare(rows, self.root)
+        if operation.action in READS:
+            return result
+        row = deepcopy(operation.expected)
+        operation.key = row.setdefault("id", uuid4().hex)
+        row["revisionDate"] = datetime.now(timezone.utc).isoformat()
+        if operation.action == "record_trash":
+            row["deletedDate"] = row["revisionDate"]
+        if operation.action == "folder_set" and operation.values not in ("fixture-folder", None):
+            raise PermissionError
+        if operation.action == "attachment_add":
+            row["attachments"] = [*(row.get("attachments") or []),
+                                  dict(id=uuid4().hex, fileName="upload.bin",
+                                       data=operation.content)]
+        operation.mark_submitted()
+        result = operation.verify([row])
+        self._rows[row["id"]] = row
+        return result
+
     async def write(self, action, args):
         from . import maintenance, projection
 

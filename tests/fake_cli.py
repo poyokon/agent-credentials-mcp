@@ -35,6 +35,16 @@ commands = {
     "edit": ["edit", "item", args[-1]],
     "delete": ["delete", "item", args[-1]],
 }
+if args == ["list", "items", "--trash"]:
+    commands["list-items"].append("--trash")
+commands["restore"] = ["restore", "item", args[-1]]
+commands["list-folders"] = ["list", "folders"]
+if args[:2] == ["create", "attachment"]:
+    commands["create"] = ["create", "attachment", "--file", str(home / "upload.bin"),
+                          "--itemid", args[-1]]
+if args[:2] == ["edit", "item-collections"]:
+    commands["edit"] = ["edit", "item-collections", args[2], "--organizationid", "org-a"]
+commands["get"] = ["get", "attachment", "file1", "--itemid", args[-2] if len(args)>1 else "", "--raw"]
 if args == ["sync", "--force"]:
     commands["sync"].append("--force")
 if (root / "ring").exists():
@@ -52,7 +62,7 @@ def check():
     assert args == commands[stage] and mark not in str(sys.argv)
     if stage in ("edit", "delete"):
         assert not args[-1].startswith("-")
-    if stage in ("create", "edit", "delete"):
+    if stage in ("create", "edit", "delete", "restore"):
         assert (home / "forced").exists()
     assert os.environ["PATH"] == "/usr/bin:/bin"
     for key in ("HOME", "TMPDIR", "BITWARDENCLI_APPDATA_DIR"):
@@ -105,7 +115,11 @@ elif stage == "list-collections":
     scope = dict(id="blue", name="Demo", organizationId="org-a", extra=mark,
                  readOnly=fault == "readOnly", hidePasswords=fault == "hidePasswords")
     count = {"ambiguous": 2, "absent": 0}.get(fault, 1)
-    print(json.dumps([scope] * count))
+    print(json.dumps([scope] * count + [dict(scope, id="green")]))
+elif stage == "list-folders":
+    print(json.dumps([dict(id="fixture-folder")]))
+elif stage == "get":
+    sys.stdout.buffer.write((root / "fixture-file").read_bytes())
 elif stage == "list-items":
     if fault == "malformed":
         print(mark)
@@ -126,7 +140,7 @@ elif stage == "list-items":
              login=dict(password=mark, totp=mark, username=mark, uris=[dict(uri=u) for u in uris]),
              notes=mark, fields=[dict(name="flag", value=mark)], attachments=[dict(data=mark)],
              card=dict(number=mark), identity=dict(name=mark), sshKey=dict(privateKey=mark)),
-        dict(base, id="two", type=2, name="Demo build"),
+        dict(base, id="two", type=2, secureNote={"type":0}, name="Demo build"),
     ]
     if store.exists():
         rows = json.loads(store.read_text())
@@ -134,12 +148,20 @@ elif stage == "list-items":
         rows[-2].pop("type", None)
     if (home / "forced").exists():
         (home / "rows").write_text(json.dumps(rows))
-    print(json.dumps(rows))
-elif stage in ("create", "edit", "delete"):
+    print(json.dumps([r for r in rows if bool(r.get("deletedDate")) == ("--trash" in args)]))
+elif stage in ("create", "edit", "delete", "restore"):
     rows = json.loads((home / "rows").read_text())
-    if stage == "delete":
-        row, = (r for r in rows if r["id"] == args[-1])
-        row["deletedDate"] = "trashed"
+    if stage in ("delete", "restore") or args[1] != "item":
+        key = args[2] if args[1] == "item-collections" else args[-1]
+        row, = (r for r in rows if r["id"] == key)
+        if args[1] == "item-collections":
+            row["collectionIds"] = json.loads(base64.b64decode(sys.stdin.buffer.read()))
+        elif args[1] == "attachment":
+            (root / "fixture-file").write_bytes(Path(args[3]).read_bytes())
+            row["attachments"].append(dict(id="file1", fileName="upload.bin"))
+        else:
+            row["deletedDate"] = "trashed" if stage == "delete" else None
+        row["revisionDate"] = str(time.time_ns())
     else:
         row = json.loads(base64.b64decode(sys.stdin.buffer.read().strip(), validate=True))
         if stage == "create":
@@ -156,6 +178,8 @@ elif stage in ("create", "edit", "delete"):
         row["revisionDate"] = str(time.time_ns())
         print(json.dumps(row))
     (root / "submitted").touch()
+    if fault == "drop-data":
+        row["card"].pop("code")
     if fault == "wrong-value":
         row["login"]["password"] = "wrong"
     if fault == "wrong-version":

@@ -1,6 +1,6 @@
 # agent-credentials-mcp
 
-通过独占的 MCP stdio 管道查询指定组织和集合的凭据元数据。管理员可按动作单独启用登录条目维护。运行时仅依赖 Python 标准库，无 HTTP 服务。
+通过独占的 MCP stdio 管道查询指定组织和集合的凭据元数据。支持登录、SSH 密钥、安全笔记、银行卡、身份五类记录。管理员逐项启用维护和受控使用。Python 标准库实现，SSH 生成与校验使用系统 OpenSSH，无 HTTP 服务。
 
 ```sh
 agent-credentials-mcp --config /example/admin/config.json
@@ -11,7 +11,13 @@ agent-credentials-mcp --config /example/admin/config.json
 - [安装、配置和授权](docs/install.md) · [CLI 配置示例](docs/config.example.json)
 - [安全边界](docs/security.md) · [测试指南](docs/testing.md) · [凭据 Skill](skills/credentials/SKILL.md)
 
+## 五类记录与受控使用
+
+[新增 19 个工具、输入绑定与限制](docs/records.md)涵盖查询、维护、密钥轮换、字段、附件、收藏、文件夹、集合和四类一次性使用。新动作默认关闭。模型仅传公开参数和非秘密引用，私有内容由管理员在进程外准备。库内轮换不更新外部系统。
+
 ## 工具
+
+下表为兼容的原 10 个工具。旧接口若需传入明文，仅限获准的可信非模型客户端。Agent 使用新增引用接口和服务端生成。
 
 所有工具都需要精确的 `organization_id` 和 `collection_id`。只接受下表列出的附加字段。所有 ID 只接受 1–64 个小写英文字母、数字、下划线或连字符。
 
@@ -30,7 +36,7 @@ agent-credentials-mcp --config /example/admin/config.json
 
 `action` 取目标工具去掉 `credentials_` 后的名称，不能检查自身。搜索忽略大小写，query 最长 128 字符，offset 为 0–100000，limit 为 1–20，默认从 0 取 10 项。每次调用独立授权和同步。搜索授权不授予详情权限。仅展示同组织、未删除、去重后仅属指定集合的条目。`uri_hosts` 只含去重排序的 `scheme://host[:port]`。管理员须保证名称、标签和来源可公开。
 
-## 维护流程
+## 原登录工具的维护流程
 
 最后四项默认关闭，旧策略无需修改。只列出主体至少有一项对应授权的写工具，调用时仍按集合核验。仅支持独占集合的活动登录条目。mock 的修改仅在当前进程有效。
 

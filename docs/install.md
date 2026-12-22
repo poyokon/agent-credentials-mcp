@@ -36,9 +36,13 @@ uv --no-config --no-cache --offline sync --locked --no-editable --no-python-down
 - 省略 `backend` 时使用 `mock`，拒绝 CLI 专属字段。使用 [bitwarden-cli 配置示例](config.example.json)时必须指定 HTTPS 的 `server_url`、`account`、`keychain_service`、`keychain_account` 及可执行的 `bw_bin`、`security_bin`。禁止 URL 用户信息、查询和片段。省略 `keychain_path` 时由系统选择钥匙链搜索范围。禁止将密码或会话写入配置。
 - `timeout` 和 `cleanup_timeout` 均为正数秒，默认分别为 30 和 3，上限分别为 120 和 10。后者仅用于 CLI 登出。接入前核对[安全边界](security.md)。
 
+## 新动作
+
+参见[记录配置](records.md)。可选的 `inputs_path` 和 `consumers_path` 分别指定私有输入与预绑定消费端文件。两者均须 0600，无符号链接。启动时加载，撤权必须关闭旧进程。确认系统有可执行的 `/usr/bin/ssh-keygen`，仅在使用 SSH 生成功能、导入及公钥查询时需要它。切回旧版本前移除新增配置键、权限行及 item_ids，保留已用票据目录，避免重放。
+
 ## 按需启用维护
 
-原有只读策略继续生效。四个新动作 `create`、`update`、`rotate_password`、`delete` 各自独立，省略即拒绝。建议只授予实际需要的动作。以下策略适用于上述 mock 配置，允许读版本和轮换，但不能创建、编辑其他字段或删除。
+原有只读策略继续生效。四个原登录动作 `create`、`update`、`rotate_password`、`delete` 各自独立，省略即拒绝。建议只授予实际需要的动作。以下策略适用于上述 mock 配置，允许读版本和轮换，但不能创建、编辑其他字段或删除。
 
 ```json
 [

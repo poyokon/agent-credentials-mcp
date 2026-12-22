@@ -75,6 +75,8 @@ class WireHarness(unittest.TestCase):
         self.send("notifications/initialized", {}, None)
 
     def close(self):
+        if self.proc.stdout.closed:
+            return
         if self.proc.poll() is None:
             self.proc.stdin.close()
         try:
