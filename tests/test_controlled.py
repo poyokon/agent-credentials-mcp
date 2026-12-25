@@ -524,7 +524,8 @@ class Controlled(CliHarness):
         self.config["timeout"] = 1
         self.fault.write_text("hang-sync")
         with self.running():
-            self.assertEqual(self.call("credentials_sync"), self.denied())
+            self.assertEqual(self.call("credentials_sync"),
+                             dict(isError=True, content=[dict(type="text", text="SessionTimeout")]))
         self.assert_reaped()
 
     def assert_reaped(self):

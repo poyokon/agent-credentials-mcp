@@ -19,11 +19,21 @@ agent-credentials-mcp --config /example/admin/config.json
 
 [可重复的只读任务](docs/read-jobs.md)通过 `credentials_run_job` 运行管理员指定的单文件程序，支持密码或同一登录的账号与密码，返回经过字段校验的统计和业务行。独立授权，默认关闭。
 
+[本机 CDP 浏览器受控填密](docs/browser-login.md)通过 `credentials_browser_fill` 与 `credentials_browser_pages` 直接读取已授权登录条目并填入本机 `127.0.0.1:<port>`（默认 9222）CDP 浏览器，校验实时页面 Origin 命中条目 `uris`，密码不进入 LLM 上下文且无需修改 `config.json`、每站脚本或逐次 `ticket`。集合具备 `use_password` 权限即自动启用。
+
+[需确认的业务操作](docs/action-jobs.md)由单独授权的 `credentials_run_action` 执行。仅允许预先登记的条目、程序和操作，默认关闭。业务写入需要先取得用户对本次操作的明确确认。
+
 ## 从项目名找到集合
 
 1. 调用 `credentials_list_collections({})` 获取当前主体可见的组织、集合、两级 ID 和已配置的用途说明。可传 `query` 按名称或用途筛选，可传 `organization_id` 限定组织。目录查询无需读取条目列表。
 2. 调用 `credentials_record_search({"query":"Demo"})` 或 `credentials_search({"query":"Demo"})` 在同时授予目录和对应搜索权限的集合中查询活动条目。命中项附组织和集合的名称与 ID。标题匹配只用于初筛。
 3. 根据项目归属、环境和用途选择目标。目录的 `policy_record_search`、`policy_record_create` 表示本地策略允许相应动作，搜索仍可能受条目白名单限制。`login_import_configured` 表示至少一个来源已绑定且有预览和导入授权。`server_write` 根据 CLI 的集合标记返回 allowed、denied 或 unknown，不能保证提交成功。详见[配置说明](docs/install.md#集合目录)。
+
+## 连续查询
+
+可为 Bitwarden CLI 开启[短时只读会话](docs/install.md#短时只读会话)。同一进程复用登录，每次调用都校验身份、同步并按当前授权返回结果。多个进程可以共用登录频率限制，彼此不共享会话。常规查询不需要先调用 status 或 sync。
+
+遇到 `RateLimited` 时，按可用的 `_meta.retryAfterSeconds` 等待再查询。不要通过切换连接连续登录。写入已提交但结果无法确认时仍返回 `Uncertain`，不得自动重试。
 
 ## 工具
 
@@ -34,7 +44,7 @@ agent-credentials-mcp --config /example/admin/config.json
 | 工具 | 其他输入 | 成功内容 |
 | --- | --- | --- |
 | credentials_status | 无 | 本次后端类型和同步状态 |
-| credentials_sync | 无 | 强制同步结果，调用结束后释放会话 |
+| credentials_sync | 无 | 显式同步并核对状态，遵循服务端配置的会话策略 |
 | credentials_list_collections | 可选 query，传两级 ID 时省略 query | 可选集合目录，传两级 ID 时保留原单集合返回格式 |
 | credentials_search | 可选 query、offset、limit | 按公开标签匹配的条目 ID、标签、可见总数和下一偏移 |
 | credentials_get_metadata | item_id | 条目 ID、公开标签和 revision_date，可附 has_password、has_totp、has_notes、uri_hosts |

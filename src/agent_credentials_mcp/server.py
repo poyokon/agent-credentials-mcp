@@ -4,7 +4,7 @@ import json
 import signal
 import sys
 
-from .service import Failure, TOOLS
+from .service import Failure, RetryAfter, TOOLS
 
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LIMIT = 65536
@@ -39,6 +39,9 @@ class Connection:
 
     async def invoke(self, key, params):
         result = await self.service.call(params["name"], params.get("arguments", {}))
+        if isinstance(result, RetryAfter):
+            return emit(key, result={"content": [{"type": "text", "text": "RateLimited"}],
+                                     "_meta": {"retryAfterSeconds": result.seconds}, "isError": True})
         failed = result is None or isinstance(result, Failure)
         if failed:
             text = "Unavailable" if result is None else result.value
@@ -131,6 +134,9 @@ class Connection:
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            close = getattr(self.service.backend, "close", None)
+            if close:
+                await close()
 
 
 def serve(service):

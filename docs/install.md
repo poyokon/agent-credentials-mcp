@@ -36,6 +36,27 @@ uv --no-config --no-cache --offline sync --locked --no-editable --no-python-down
 - 省略 `backend` 时使用 `mock`，拒绝 CLI 专属字段。使用 [bitwarden-cli 配置示例](config.example.json)时必须指定 HTTPS 的 `server_url`、`account`、`keychain_service`、`keychain_account` 及可执行的 `bw_bin`、`security_bin`。禁止 URL 用户信息、查询和片段。省略 `keychain_path` 时由系统选择钥匙链搜索范围。禁止将密码或会话写入配置。
 - `timeout` 和 `cleanup_timeout` 均为正数秒，默认分别为 30 和 3，上限分别为 120 和 10。后者仅用于 CLI 登出。接入前核对[安全边界](security.md)。
 
+## 短时只读会话
+
+仅适用于 bitwarden-cli。省略 `session_policy` 时，每次调用仍使用独立会话。开启时配置两个独立的 0700 目录，使用服务账号拥有的本机文件系统和支持 flock 的文件系统。以下为配置片段。
+
+```json
+{
+  "runtime_root": "/example/private/profiles",
+  "session_policy": {
+    "directory": "/example/private/login-pacing",
+    "idle_seconds": 120,
+    "login_interval": 60,
+    "burst": 8
+  }
+}
+```
+
+- `directory` 为必填项。连接同一服务、共用登录限额的进程应使用同一个目录及相同参数。目录中的 0600 文件仅记录时间和剩余登录额度，不保存账号、密码或会话。仅本机配置了该目录的进程参与协调。
+- 其余三项均为整数，示例给出默认值。`idle_seconds` 为 1–300 秒，空闲超时登出。单次登录最长复用 10 分钟。正在进行的调用按原请求时限完成，再释放会话。`login_interval` 为恢复一次登录所需秒数，范围 1–600。`burst` 为本机可累积的登录次数，范围 2–10。请根据实际服务端限额和其他客户端的用量保留余量。
+- 在同一 stdio 连接内连续查询不会反复取密码。调用仍各自执行强制同步。其他操作在创建独立会话前先扣减登录额度，写入先预留两次，覆盖提交和独立回读。提前失败也不返还额度。服务端明确限流时清空剩余额度。等待时间是估计值，其他客户端可能先使用恢复的额度。
+- 重新连接后生效。回退时先正常关闭旧连接，确认对应会话目录已释放，再移除 `session_policy` 并恢复旧程序。不要手动删除在用的限流文件或会话目录。
+
 ## 集合目录
 
 给需要被发现的每个集合显式授权 `list_collections`。服务使用一次同步后的 `bw list organizations` 和 `bw list collections` 与授权取交集。没有该动作的集合仍可按原有授权用精确 ID 查询。跨集合按标题查找还需对应的 `search` 或 `record_search`，条目白名单继续生效。
@@ -62,7 +83,7 @@ uv --no-config --no-cache --offline sync --locked --no-editable --no-python-down
 
 导入已有登录时，由管理员登记 [login_sources](records.md#本机登录导入) 并在策略中单独授权。可按单条授权，也可将专用目录绑定到一个集合。修改绑定或策略后关闭旧进程并重连。在已授权目录内新增合规文件或更新已授权内容时，只需重新查询并预览。回退时撤销新增的绑定和对应动作，保留其他来源仍需使用的权限。
 
-参见[记录配置](records.md)。可选的 `inputs_path` 和 `consumers_path` 分别指定私有输入与预绑定消费端文件。两者均须 0600，无符号链接。启动时加载，撤权必须关闭旧进程。确认系统有可执行的 `/usr/bin/ssh-keygen`，仅在使用 SSH 生成功能、导入及公钥查询时需要它。切回旧版本前移除新增配置键、权限行及 item_ids，保留已用票据目录，避免重放。
+参见[记录配置](records.md)。可选的 `inputs_path` 和 `consumers_path` 分别指定私有输入与预绑定消费端文件，均须 0600，无符号链接。启动时加载，撤权必须关闭旧进程。确认系统有可执行的 `/usr/bin/ssh-keygen`，仅在使用 SSH 生成功能、导入及公钥查询时需要它。切回旧版本前移除新增配置键、权限行及 item_ids，保留已用票据目录，避免重放。
 
 ## 按需启用维护
 

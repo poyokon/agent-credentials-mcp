@@ -8,7 +8,7 @@ from enum import Enum
 from functools import cached_property
 from typing import Optional
 
-from . import delivery, discovery, maintenance, projection, records, sources
+from . import browser_cdp, delivery, discovery, maintenance, projection, records, sessions, sources
 
 PREFIX = "credentials_"
 
@@ -22,6 +22,15 @@ class Failure(Enum):
     COLLECTION_DENIED = "CollectionWriteDenied"
     ITEM_DENIED = "ItemWriteDenied"
     FORBIDDEN = "PermissionDenied"
+    RATE_LIMITED = "RateLimited"
+    TIMEOUT = "SessionTimeout"
+    CONNECTION_FAILED = "ConnectionFailed"
+    LOGIN_REJECTED = "LoginRejected"
+
+
+@dataclass(frozen=True)
+class RetryAfter:
+    seconds: int
 
 
 class WriteRejected(Exception):
@@ -38,8 +47,11 @@ class WriteRejected(Exception):
 WRITES = frozenset({"create", "update", "rotate_password", "delete"})
 ITEM_ACTIONS = frozenset({"get_metadata", "update", "rotate_password", "delete"})
 WRITES |= records.WRITES
-ITEM_ACTIONS |= records.ACTIONS - {"record_search", "record_create"} - records.IMPORTS
+ITEM_ACTIONS |= records.ACTIONS - {"record_search", "record_create", "browser_pages"} - records.IMPORTS
 DESCRIPTIONS = {
+    "browser_pages": "List open page tabs (target_id and origin only) on the local loopback CDP browser (127.0.0.1, default port 9222).",
+    "browser_fill": "Fill a login form on the local loopback CDP browser (127.0.0.1, default port 9222) directly from Vaultwarden without returning secrets. Verifies live page origin matches the item's URIs. Never retry an uncertain fill.",
+    "run_action": "Run a pinned operation with business options only. Confirm writes only after explicit user approval. Never retry an uncertain action.",
     "run_job": "Run a registered read-only job for an exact login and purpose. Returns approved business metrics and rows only. No command, endpoint or secret arguments.",
     **{op: "One use by a pre-bound silent consumer. Never retry. No secret output."
        for op in sorted(delivery.ACTIONS)},
@@ -61,8 +73,8 @@ DESCRIPTIONS = {
     "record_copy": "Copy to a new public name within the same collection.",
     "record_trash": "Soft delete at the expected revision.",
     "record_restore": "Restore an exclusively scoped trashed record.",
-    "status": "Verify a fresh session for one authorized collection.",
-    "sync": "Synchronize an isolated session. No persistent state.",
+    "status": "Verify current identity and sync for one authorized collection. Reads already sync.",
+    "sync": "Synchronize the isolated CLI profile. Reads already sync. On RateLimited wait before opening another login.",
     "list_collections": "Start here with {} to discover authorized organizations, collections, IDs, placement guidance and policy flags. Optional query filters names or guidance. Both IDs return the legacy single collection.",
     "search": "Search active public labels with query alone across authorized collections, or browse by both IDs. Offset counts visible matches only.",
     "get_metadata": "Return public metadata for a single visible item.",
@@ -106,10 +118,29 @@ EXTRA = {
 }
 
 
+CDP_PORT = {"type": "integer", "minimum": 1024, "maximum": 65535, "default": 9222}
+SELECTOR = {"type": "string", "minLength": 1, "maxLength": 256, "pattern": r"\S"}
+TARGET_ID = {"type": "string", "minLength": 1, "maxLength": 128, "pattern": r"^[A-Za-z0-9._:-]+$"}
 KIND = {"type": "string", "enum": sorted(records.TYPES)}
 SOURCE = {"source_ref": ID, "entry": ID, "name": FIELDS["name"]}
 EXTRA.update({op: {"item_id": ID, "ticket": ID, "purpose": ID} for op in delivery.ACTIONS},
+    browser_pages={"port": CDP_PORT},
+    browser_fill={
+        "item_id": ID,
+        "port": CDP_PORT,
+        "target_id": TARGET_ID,
+        "username_selector": SELECTOR,
+        "password_selector": SELECTOR,
+        "totp_selector": SELECTOR,
+        "submit_selector": SELECTOR,
+        "submit_enter": {"type": "boolean"},
+        "fill_username": {"type": "boolean"},
+        "fill_password": {"type": "boolean"},
+    },
     run_job={"item_id": ID, "purpose": ID},
+    run_action={"item_id": ID, "purpose": ID, "operation": ID, "confirmed": {"type": "boolean"},
+                "parameters": {"type": "array", "maxItems": 80,
+                               "items": {"type": "string", "maxLength": 8192}}},
     login_sources={"source_ref": ID}, login_preview=SOURCE, login_import={**SOURCE, "preview_id": ID},
     favorite_set={**VERSIONED, "favorite": {"type": "boolean"}},
     collection_move={**VERSIONED, "destination_id": ID},
@@ -124,6 +155,7 @@ EXTRA.update({op: {"item_id": ID, "ticket": ID, "purpose": ID} for op in deliver
 )
 REQUIRED = {**{op: ["ticket", "purpose"] for op in delivery.ACTIONS},
             "run_job": ["purpose"],
+            "run_action": ["purpose", "operation", "confirmed", "parameters"],
             "login_preview": list(SOURCE), "login_import": [*SOURCE, "preview_id"],
             "favorite_set": ["favorite"], "collection_move": ["destination_id"],
             "field_set": ["input_ref"], "attachment_add": ["input_ref"], "folder_set": ["input_ref"],
@@ -175,10 +207,10 @@ def schema(action):
 
 TOOLS = {PREFIX + action: {"name": PREFIX + action, "description": description,
                            "inputSchema": schema(action),
-                           "annotations": {"readOnlyHint": action not in WRITES | delivery.ACTIONS,
-                                           "openWorldHint": action in delivery.ACTIONS or action == "run_job",
+                           "annotations": {"readOnlyHint": action not in WRITES | delivery.ACTIONS | {"run_action", "browser_fill"},
+                                           "openWorldHint": action in delivery.ACTIONS | {"run_job", "run_action", "browser_fill", "browser_pages"},
                                            **({"destructiveHint": action != "create",
-                                               "idempotentHint": False} if action in WRITES | delivery.ACTIONS else {})}}
+                                               "idempotentHint": False} if action in WRITES | delivery.ACTIONS | {"run_action", "browser_fill"} else {})}}
          for action, description in DESCRIPTIONS.items()}
 
 
@@ -199,6 +231,10 @@ def validate(action, args):
         elif kind == "array":
             if not isinstance(value, list) or len(value) > rule["maxItems"]:
                 raise ValueError
+            if action == "run_action" and any(
+                    not isinstance(s, str) or len(s) > rule["items"]["maxLength"] or "\x00" in s
+                    for s in value):
+                raise ValueError
         elif kind == "integer":
             if type(value) is not int or not rule["minimum"] <= value <= rule["maximum"]:
                 raise ValueError
@@ -206,6 +242,10 @@ def validate(action, args):
               or len(value) < rule.get("minLength", 0)):
             raise ValueError
         elif rule is ID and not re.fullmatch(rule["pattern"], value):
+            raise ValueError
+        elif rule is TARGET_ID and not re.fullmatch(rule["pattern"], value):
+            raise ValueError
+        elif rule is SELECTOR and (not value.strip() or not value.isprintable() or "\x00" in value):
             raise ValueError
         elif "enum" in rule and value not in rule["enum"]:
             raise ValueError
@@ -280,6 +320,7 @@ class Service:
     catalog: Optional[sources.Catalog] = None
     jobs: Optional[object] = None
     guides: Optional[dict] = None
+    action_jobs: Optional[object] = None
 
     def __post_init__(self):
         object.__setattr__(self, "grants", frozenset(self.grants))
@@ -308,6 +349,14 @@ class Service:
         allowed = {g[3] for g in self.grants if g[0] == self.subject}
         if not self.jobs or "use_password" not in allowed:
             allowed.discard("run_job")
+        if not self.action_jobs or "use_password" not in allowed:
+            allowed.discard("run_action")
+        if "use_password" not in allowed:
+            allowed.discard("browser_fill")
+            allowed.discard("browser_pages")
+        else:
+            allowed.add("browser_fill")
+            allowed.add("browser_pages")
         for action in records.IMPORTS:
             if not self.catalog or not self.catalog.enabled(self.subject, self.grants, action):
                 allowed.discard(action)
@@ -334,7 +383,19 @@ class Service:
             org, collection = args["organization_id"], args["collection_id"]
             target = args.get("action", action)
             item_id = args.get("item_id")
-            allowed = self.authorize(org, collection, action, item_id)
+            if action == "browser_pages":
+                has_pw = any(
+                    g[:3] == (self.subject, org, collection) and g[3] == "use_password"
+                    for g in self.grants
+                )
+                if not has_pw:
+                    raise PermissionError
+                cfg = browser_cdp.Config.for_port(args.get("port", 9222))
+                result = await browser_cdp.browser_pages(cfg)
+                outcome = "ok"
+                return result
+            auth_action = "use_password" if action == "browser_fill" else action
+            allowed = self.authorize(org, collection, auth_action, item_id)
             if action != target:
                 self.authorize(org, collection, target, item_id)
             if (target in WRITES and getattr(self.backend, "open_world", False)
@@ -345,14 +406,26 @@ class Service:
             if action in WRITES or action in records.ACTIONS:
                 try:
                     async with self.write_lock:
-                        if action == "run_job":
+                        if action == "browser_fill":
+                            if "totp_selector" in args:
+                                self.authorize(org, collection, "use_totp", item_id)
+                            cfg = browser_cdp.Config.for_port(args.get("port", 9222))
+                            op = records.Operation(
+                                action, args, {"want_totp": "totp_selector" in args})
+                            data = await self.backend.perform(op)
+                            result = await browser_cdp.browser_fill(cfg, args, data)
+                        elif action in {"run_job", "run_action"}:
                             self.authorize(org, collection, "use_password", item_id)
-                            if not self.jobs:
+                            jobs = self.jobs if action == "run_job" else self.action_jobs
+                            if not jobs:
                                 raise PermissionError
-                            task, program = self.jobs.resolve(self.subject, args)
+                            task, program = jobs.resolve(self.subject, args)
                             op = records.Operation(action, args, task["fields"])
                             data = await self.backend.perform(op)
-                            result = await self.jobs.run(task, program, data)
+                            if action == "run_action":
+                                result = await jobs.run_action(task, program, data, args)
+                            else:
+                                result = await jobs.run(task, program, data)
                         elif action in delivery.ACTIONS:
                             binding = delivery.authorize(self.consumers, self.subject, action, args)
                             op = records.Operation(action, args, binding)
@@ -384,6 +457,18 @@ class Service:
                 result = project(snapshot, org, collection, action, target, args, allowed)
             outcome = "ok"
             return result
+        except sessions.RateLimited as exc:
+            outcome = "rate_limited"
+            return RetryAfter(exc.seconds) if exc.seconds else Failure.RATE_LIMITED
+        except sessions.ConnectionFailed:
+            outcome = "connection_failed"
+            return Failure.CONNECTION_FAILED
+        except sessions.LoginRejected:
+            outcome = "login_rejected"
+            return Failure.LOGIN_REJECTED
+        except sessions.SessionTimeout:
+            outcome = "session_timeout"
+            return Failure.TIMEOUT
         except projection.UnknownPermissions as exc:
             outcome = "permissions_unknown"
             return Failure.ITEM_UNKNOWN if exc.args == ("item",) else Failure.COLLECTION_UNKNOWN

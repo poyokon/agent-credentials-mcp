@@ -99,6 +99,15 @@ if fault == "hang-" + stage:
     time.sleep(30)
     sys.exit(4)
 record("force" if args == ["sync", "--force"] else stage)
+if fault == "rate-" + stage:
+    prefix = "Syncing failed: " if stage == "sync" else ""
+    print(prefix + "Rate limit exceeded. Try again later.", file=sys.stderr)
+    sys.exit(1)
+if stage == "login" and fault in ("bad-password", "network-error", "ambiguous-rate"):
+    print({"bad-password": "Invalid username or password.",
+           "network-error": "request " + mark + " failed: getaddrinfo ENOTFOUND",
+           "ambiguous-rate": mark + " 429 too many requests"}[fault], file=sys.stderr)
+    sys.exit(1)
 if fault == stage or (fault == "deny-with-logout-error" and stage == "logout"):
     print(mark)
     sys.exit(3)

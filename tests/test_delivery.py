@@ -111,7 +111,7 @@ class Delivery(harness.CliHarness):
 
     def test_typed_cli_and_uncertain(self):
         from agent_credentials_mcp.records import ACTIONS
-        self.policy.write_text(json.dumps([dict(self.row, actions=sorted(ACTIONS)),
+        self.policy.write_text(json.dumps([dict(self.row, actions=sorted(ACTIONS - {"run_action"})),
                                            dict(self.row, collection_id="green",
                                                 actions=["collection_move"])]))
         inputs = self.root / "inputs"

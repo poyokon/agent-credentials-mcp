@@ -1,4 +1,4 @@
-"""Administrator-pinned, repeatable read jobs. Never a general command API."""
+"""Administrator-pinned, read jobs and separately authorized actions. Never a general command API."""
 import asyncio
 import hashlib
 import json
@@ -69,6 +69,9 @@ class Catalog:
         return task, program
 
     async def run(self, task, program, credentials):
+        return await self._invoke(task, program, credentials, "--vault-read", credentials)
+
+    async def _invoke(self, task, program, credentials, flag, payload):
         from .bitwarden import run
 
         with TemporaryDirectory(prefix="credential-job-", dir=self.root) as home:
@@ -79,7 +82,50 @@ class Catalog:
             env = dict(PATH="/usr/bin:/bin", HOME=home, TMPDIR=home,
                        CREDENTIALS_JOB_DIR=str(Path(task["script"]).parent))
             raw = await asyncio.wait_for(
-                run(env, task["python"], "-IB", str(worker), "--vault-read",
-                    payload=json.dumps(credentials).encode(), output_limit=131072),
+                run(env, task["python"], "-IB", str(worker), flag,
+                    payload=json.dumps(payload).encode(), output_limit=131072),
                 timeout=task["timeout"])
             return project(raw, task, credentials)
+
+
+class ActionCatalog(Catalog):
+    """Separate manifest. Options are data on stdin, never interpreter arguments."""
+
+    def __init__(self, entries, subject, root, checked, identifier, seconds):
+        if not isinstance(entries, list):
+            raise ValueError
+        tasks = []
+        self.modes = {}
+        for entry in entries:
+            task = dict(entry)
+            operations = task.pop("operations")
+            if not isinstance(operations, dict) or not operations:
+                raise ValueError
+            for operation, mode in operations.items():
+                if mode not in ("read", "write"):
+                    raise ValueError
+                key = (subject, *(task[k] for k in KEYS), identifier(operation))
+                self.modes[key] = mode
+            tasks.append(task)
+        super().__init__(tasks, subject, root, checked, identifier, seconds)
+
+    def resolve(self, subject, args):
+        mode = self.modes[(subject, *(args[k] for k in KEYS), args["operation"])]
+        if args["confirmed"] is not (mode == "write"):
+            raise PermissionError
+        return super().resolve(subject, args)
+
+    async def run_action(self, task, program, credentials, args):
+        from .maintenance import Uncertain
+
+        payload = {k: args[k] for k in ("operation", "confirmed", "parameters")}
+        payload["credentials"] = credentials
+        try:
+            result = await self._invoke(task, program, credentials, "--vault-action", payload)
+            if result["counts"].get("error_code") == 2:
+                raise ValueError
+            return result
+        except (Exception, asyncio.CancelledError):
+            if args["confirmed"]:
+                raise Uncertain from None
+            raise
