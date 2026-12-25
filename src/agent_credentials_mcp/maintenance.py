@@ -83,11 +83,12 @@ def check_duplicates(candidate, others):
             raise Conflict
 
 
-def target(rows, args):
+def target(rows, args, *, full_payload):
     row, = (r for r in rows if r["id"] == args["item_id"])
     revision = row.get("revisionDate")
     if not projection.is_login(row) or not isinstance(revision, str) or not revision.strip():
         raise PermissionError
+    projection.check_item_write(row, full_payload=full_payload)
     if revision != args["expected_revision_date"]:
         raise StaleRevision
     return row
@@ -100,7 +101,7 @@ def prepare(action, args, rows):
         row = {"organizationId": args["organization_id"], "type": 1,
                "collectionIds": [args["collection_id"]], "login": {}}
     else:
-        current = target(rows, args)
+        current = target(rows, args, full_payload=action != "delete")
         row = deepcopy(current)
     if action == "delete":
         return row

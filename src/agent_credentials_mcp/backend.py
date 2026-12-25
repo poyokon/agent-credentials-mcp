@@ -17,7 +17,7 @@ class Collection:
     org: str
     key: str
     name: str
-    writable: bool = True
+    writable: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -37,11 +37,13 @@ class Item:
     metadata: Optional[LoginMetadata] = None
     is_login: bool = True
     revision_date: Optional[str] = None
+    writable: Optional[bool] = None
 
 
 @dataclass(frozen=True)
 class FixtureItem(Item):
     revision_date: str = "2026-01-01T00:00:00Z"
+    writable: bool = True
     password: str = field(default=CANARY, repr=False)
     uri: str = field(default="https://example.invalid/?token=" + CANARY, repr=False)
 
@@ -54,9 +56,9 @@ class Snapshot:
 
 
 FIXTURE = Snapshot(
-    (Collection("org-a", "blue", "Demo"),
-     Collection("org-a", "red", "Demo"),
-     Collection("org-b", "blue", "Demo")),
+    (Collection("org-a", "blue", "Demo", writable=True),
+     Collection("org-a", "red", "Demo", writable=True),
+     Collection("org-b", "blue", "Demo", writable=True)),
     (FixtureItem("org-a", frozenset({"red"}), "hidden", "Restricted"),
      FixtureItem("org-a", frozenset({"blue"}), "one", "Demo mail"),
      FixtureItem(None, frozenset(), "personal", "Private"),
@@ -124,25 +126,41 @@ class MockBackend:
         self.timeout = timeout
         self._rows = {}
 
+    def _records(self, view):
+        rows = list(self._rows.values())
+        for item in view.items:
+            if item.key not in self._rows:
+                rows.append(dict(id=item.key, organizationId=item.org,
+                                 edit=item.writable, viewPassword=True,
+                                 collectionIds=list(item.collections), name=item.label,
+                                 revisionDate=item.revision_date, type=1 if item.is_login else 2,
+                                 login=dict(username=item.key, password=getattr(item, "password", ""),
+                                            uris=[{"uri": getattr(item, "uri", "")}])))
+        return rows
+
+    @staticmethod
+    def _collections(view):
+        return [dict(id=c.key, name=c.name, organizationId=c.org, hidePasswords=False,
+                     readOnly=None if c.writable is None else c.writable is not True)
+                for c in view.collections]
+
+    async def discover(self, request):
+        view = await self.snapshot()
+        orgs = [dict(id=org, name=org) for org in {c.org for c in view.collections}]
+        return request.project(orgs, self._collections(view), self._records(view) if request.search else [])
+
     async def perform(self, operation):
         from copy import deepcopy
         from .records import READS
 
         view = await self.snapshot()
-        operation.check_collection([dict(id=c.key, organizationId=c.org, readOnly=not c.writable)
-                                    for c in view.collections])
-        rows = list(self._rows.values())
-        for item in view.items:
-            if item.key not in self._rows:
-                rows.append(dict(id=item.key, organizationId=item.org,
-                                 collectionIds=list(item.collections), name=item.label,
-                                 revisionDate=item.revision_date, type=1 if item.is_login else 2,
-                                 login=dict(username=item.key, password=getattr(item, "password", ""),
-                                            uris=[{"uri": getattr(item, "uri", "")}])))
-        result = await operation.prepare(rows, self.root)
+        operation.check_collection(self._collections(view))
+        result = await operation.prepare(self._records(view), self.root)
         if operation.action in READS:
             return result
         row = deepcopy(operation.expected)
+        row.setdefault("edit", True)
+        row.setdefault("viewPassword", True)
         operation.key = row.setdefault("id", uuid4().hex)
         row["revisionDate"] = datetime.now(timezone.utc).isoformat()
         if operation.action == "record_trash":
@@ -164,8 +182,7 @@ class MockBackend:
         view = await self.snapshot()
         scope, = (c for c in view.collections if c.org == args["organization_id"]
                   and c.key == args["collection_id"])
-        if not scope.writable:
-            raise PermissionError
+        projection.require_write(scope.writable)
         rows = []
         for item in view.items:
             if item.org != scope.org or item.collections != {scope.key}:
@@ -173,6 +190,7 @@ class MockBackend:
             row = self._rows.get(item.key)
             if row is None:
                 row = dict(id=item.key, organizationId=item.org, collectionIds=[scope.key],
+                           edit=item.writable, viewPassword=True,
                            revisionDate=item.revision_date, name=item.label,
                            type=1 if item.is_login else 2,
                            login=dict(username=item.key, password=getattr(item, "password", ""),
@@ -180,6 +198,8 @@ class MockBackend:
             if projection.exclusive(row, args):
                 rows.append(row)
         row = maintenance.prepare(action, args, rows)
+        row.setdefault("edit", True)
+        row.setdefault("viewPassword", True)
         if action == "create":
             row["id"] = uuid4().hex
         row["revisionDate"] = datetime.now(timezone.utc).isoformat()

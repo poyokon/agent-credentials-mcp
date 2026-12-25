@@ -36,7 +36,31 @@ uv --no-config --no-cache --offline sync --locked --no-editable --no-python-down
 - 省略 `backend` 时使用 `mock`，拒绝 CLI 专属字段。使用 [bitwarden-cli 配置示例](config.example.json)时必须指定 HTTPS 的 `server_url`、`account`、`keychain_service`、`keychain_account` 及可执行的 `bw_bin`、`security_bin`。禁止 URL 用户信息、查询和片段。省略 `keychain_path` 时由系统选择钥匙链搜索范围。禁止将密码或会话写入配置。
 - `timeout` 和 `cleanup_timeout` 均为正数秒，默认分别为 30 和 3，上限分别为 120 和 10。后者仅用于 CLI 登出。接入前核对[安全边界](security.md)。
 
+## 集合目录
+
+给需要被发现的每个集合显式授权 `list_collections`。服务使用一次同步后的 `bw list organizations` 和 `bw list collections` 与授权取交集。没有该动作的集合仍可按原有授权用精确 ID 查询。跨集合按标题查找还需对应的 `search` 或 `record_search`，条目白名单继续生效。
+
+可选的 `collection_guides` 放在服务配置中。仅填写可以公开的名称和简短用途说明，禁止加入账号、密码、令牌、路径和操作指令。
+
+```json
+{
+  "collection_guides": [
+    {
+      "organization_id": "org-a",
+      "collection_id": "blue",
+      "organization_name": "Team",
+      "name": "Demo",
+      "placement": "项目开发和联调环境的测试账号"
+    }
+  ]
+}
+```
+
+每对 ID 至多配置一次，文本各限 256 个可打印字符。两级 ID 与两个实时名称都一致时才显示用途。改名后需更新说明。没有说明的已授权集合仍可发现。说明不授予权限。修改配置或升级工具后重连 stdio，并刷新客户端工具列表。回退旧版前先移除此配置项。
+
 ## 新动作
+
+导入已有登录时，由管理员登记 [login_sources](records.md#本机登录导入) 并在策略中单独授权。可按单条授权，也可将专用目录绑定到一个集合。修改绑定或策略后关闭旧进程并重连。在已授权目录内新增合规文件或更新已授权内容时，只需重新查询并预览。回退时撤销新增的绑定和对应动作，保留其他来源仍需使用的权限。
 
 参见[记录配置](records.md)。可选的 `inputs_path` 和 `consumers_path` 分别指定私有输入与预绑定消费端文件。两者均须 0600，无符号链接。启动时加载，撤权必须关闭旧进程。确认系统有可执行的 `/usr/bin/ssh-keygen`，仅在使用 SSH 生成功能、导入及公钥查询时需要它。切回旧版本前移除新增配置键、权限行及 item_ids，保留已用票据目录，避免重放。
 

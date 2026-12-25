@@ -44,6 +44,23 @@ else:
 
 
 class Delivery(harness.CliHarness):
+    def test_check_both_collections_before_move(self):
+        self.policy.write_text(json.dumps([dict(self.row, collection_id=key, actions=["collection_move"])
+                                           for key in ("blue", "green")]))
+        self.start()
+        args = dict(item_id="one", destination_id="green", expected_revision_date="2026-01-01T00:00:00Z")
+        self.fault.write_text("readonly-destination")
+        self.assertEqual(self.call("credentials_collection_move", **args), self.denied())
+        self.assertNotIn("list-items", self.stages())
+        self.assertNotIn("edit", self.stages())
+        self.fault.write_text("missing-destination")
+        reply = self.call("credentials_collection_move", **args)
+        self.assertFalse(reply["isError"])
+        self.assertEqual(self.stages().count("edit"), 1)
+        rows = json.loads((self.root / "synthetic.json").read_text())
+        moved, = (row for row in rows if row["id"] == "one")
+        self.assertEqual(moved["collectionIds"], ["green"])
+
     def test_silent_delivery(self):
         self.assertEqual(delivery.totp(base64.b32encode(b"12345678901234567890").decode(), 59),
                          "287082")
@@ -116,6 +133,7 @@ class Delivery(harness.CliHarness):
             finally:
                 self.close()
 
+        self.fault.write_text("omit-flags")
         v = call("record_create", dict(code=mark, number=mark), record_type="card", name="card")
         v = call("record_update", dict(brand="Visa"), **v)
         source = v["item_id"]

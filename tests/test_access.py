@@ -74,7 +74,7 @@ class Access(unittest.IsolatedAsyncioTestCase):
 
     async def test_missing_revision_date_rejected(self):
         broken = Snapshot(
-            (Collection("org-a", "blue", "Demo"),),
+            (Collection("org-a", "blue", "Demo", writable=True),),
             (FixtureItem("org-a", frozenset({"blue"}), "none-rev", "No rev", revision_date=None),
              FixtureItem("org-a", frozenset({"blue"}), "blank-rev", "Blank rev", revision_date="   ")),
         )

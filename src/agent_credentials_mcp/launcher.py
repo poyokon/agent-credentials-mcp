@@ -7,13 +7,14 @@ import sys
 from pathlib import Path
 
 from .backend import MockBackend
-from . import delivery
+from . import delivery, discovery, jobs, sources
 from .bitwarden import Bitwarden
 from .projection import validate_server
 from .server import serve, unique
 from .service import DESCRIPTIONS, ID, ITEM_ACTIONS, Service
 
-COMMON = {"consumers_path", "inputs_path", "subject", "policy_path", "backend", "runtime_root", "timeout", "cleanup_timeout"}
+COMMON = {"consumers_path", "jobs_path", "inputs_path", "login_sources", "subject", "policy_path",
+          "backend", "runtime_root", "timeout", "cleanup_timeout", "collection_guides"}
 SELECTORS = {"account", "keychain_account", "keychain_service"}
 CLI = SELECTORS | {"server_url", "keychain_path", "bw_bin", "security_bin"}
 
@@ -29,16 +30,37 @@ def checked(path, kind):
     fd = os.open("/", flags | os.O_DIRECTORY)
     try:
         for index, name in enumerate(parts):
-            directory = index < len(parts) - 1 or kind == "directory"
+            directory = index < len(parts) - 1 or kind in {"directory", "source_directory"}
             child = os.open(name, flags | (os.O_DIRECTORY if directory else 0), dir_fd=fd)
             os.close(fd)
             fd = child
-        mode = os.fstat(fd).st_mode
+        info = os.fstat(fd)
+        mode = info.st_mode
+        if kind == "source_directory":
+            if stat.S_IMODE(mode) != 0o700 or info.st_uid != os.geteuid():
+                raise ValueError
+            return sorted(os.listdir(fd))
         if kind == "directory":
             if stat.S_IMODE(mode) != 0o700:
                 raise ValueError
         elif not stat.S_ISREG(mode) or mode & 0o022:
             raise ValueError
+        elif kind == "program":
+            if info.st_uid != os.geteuid() or info.st_nlink != 1 or not 0 < info.st_size <= 262144:
+                raise ValueError
+            with open(fd, "rb", closefd=False) as stream:
+                return stream.read(262145)
+        elif kind == "source":
+            if (stat.S_IMODE(mode) != 0o600 or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or info.st_size > sources.MAX_BYTES):
+                raise ValueError
+            with open(fd, "rb", closefd=False) as stream:
+                data = stream.read(sources.MAX_BYTES + 1)
+            after = os.fstat(fd)
+            if (len(data) != info.st_size or info.st_ctime_ns != after.st_ctime_ns
+                    or info.st_mtime_ns != after.st_mtime_ns):
+                raise ValueError
+            return json.loads(data, object_pairs_hook=unique)
         elif kind in ("json", "inputs"):
             if kind == "inputs" and stat.S_IMODE(mode) != 0o600:
                 raise ValueError
@@ -147,7 +169,11 @@ def load(path):
     if not isinstance(inputs, dict):
         raise ValueError
     uses = consumers(config["consumers_path"], subject, root) if "consumers_path" in config else None
-    return Service(subject, grants, adapter, inputs, uses)
+    catalog = sources.Catalog(config["login_sources"], checked) if "login_sources" in config else None
+    tasks = jobs.Catalog(checked(config["jobs_path"], "inputs"), subject, root,
+                         checked, identifier, seconds) if "jobs_path" in config else None
+    guides = discovery.parse_guides(config.get("collection_guides", []), identifier)
+    return Service(subject, grants, adapter, inputs, uses, catalog, tasks, guides)
 
 
 def main():

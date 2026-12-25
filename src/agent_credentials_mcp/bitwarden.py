@@ -10,12 +10,35 @@ from dataclasses import dataclass
 from tempfile import TemporaryDirectory
 from typing import Optional
 
-from . import maintenance, projection, records
+from . import discovery, maintenance, projection, records
 from .server import unique
-from .service import ID
+from .service import Failure, ID, WriteRejected
 
 DEVNULL = asyncio.subprocess.DEVNULL
 MAX_OUTPUT = 32 * 1024 * 1024
+WRITE_DENIALS = {
+    "no rights to modify the collection": Failure.COLLECTION_DENIED,
+    "you do not have permission to edit this item": Failure.ITEM_DENIED,
+    "you do not have permission to edit this cipher": Failure.ITEM_DENIED,
+    "you do not have permission to perform this action": Failure.FORBIDDEN,
+    "forbidden": Failure.FORBIDDEN,
+}
+
+
+def write_response(code, output):
+    """Classify only the CLI's structured response to a single write command."""
+    reply = json.loads(output, object_pairs_hook=unique)
+    if not isinstance(reply, dict):
+        raise ValueError
+    if code == 0 and reply.get("success") is True:
+        return reply.get("data")
+    if (code == 1 and reply.get("success") is False
+            and reply.keys() <= {"success", "message", "data"} and reply.get("data") is None
+            and isinstance(reply.get("message"), str)):
+        reason = WRITE_DENIALS.get(reply["message"].strip().removesuffix(".").casefold())
+        if reason is not None:
+            raise WriteRejected(reason)
+    raise RuntimeError
 
 
 async def terminate(process):
@@ -29,7 +52,15 @@ async def terminate(process):
     await process.communicate()
 
 
-async def run(env, *argv, capture=True, payload=None, on_spawn=None, silent=False):
+async def run(env, *argv, capture=True, payload=None, on_spawn=None, silent=False,
+              output_limit=MAX_OUTPUT):
+    # BW_RESPONSE wraps JSON on stdout. Never parse stderr, status, or logout as
+    # proof of a rejected write. Even commands without a receipt can be refused.
+    writing = on_spawn is not None
+    if writing:
+        env = dict(env, BW_RESPONSE="true")
+        capture = True
+
     async def start():
         process = await asyncio.create_subprocess_exec(
             *argv, shell=False, start_new_session=True, env=env, cwd=env["HOME"],
@@ -62,7 +93,7 @@ async def run(env, *argv, capture=True, payload=None, on_spawn=None, silent=Fals
                 if silent:
                     raise ValueError
                 output.extend(chunk)
-                if len(output) > MAX_OUTPUT:
+                if len(output) > output_limit:
                     raise ValueError
         if silent:
             await process.stdin.wait_closed()
@@ -70,6 +101,8 @@ async def run(env, *argv, capture=True, payload=None, on_spawn=None, silent=Fals
     except BaseException:
         await terminate(process)
         raise
+    if writing:
+        return write_response(code, output)
     if code:
         raise RuntimeError
     return output
@@ -144,6 +177,10 @@ class Bitwarden:
         await run(env, self.bw_bin, "sync", *flags, capture=False)
         await self._verify(env, synced=True)
         collections = await self._json(env, "list", "collections")
+        if isinstance(operation, discovery.Request):
+            organizations = await self._json(env, "list", "organizations")
+            rows = await self._json(env, "list", "items") if operation.search else []
+            return operation.project(organizations, collections, rows)
         if operation:
             operation.check_collection(collections)
         trash = isinstance(operation, records.Operation) and operation.trash()
@@ -165,6 +202,9 @@ class Bitwarden:
     async def snapshot(self):
         return await self._session(None)
 
+    async def discover(self, request):
+        return await self._session(request)
+
     async def write(self, action, args):
         return await self.perform(Mutation(action, args))
 
@@ -174,6 +214,8 @@ class Bitwarden:
         try:
             await self._session(operation)
             return await self._session(operation)
+        except WriteRejected:
+            raise
         except (Exception, asyncio.CancelledError):
             if operation.submitted:
                 raise maintenance.Uncertain from None
@@ -188,16 +230,27 @@ class Bitwarden:
             env["PATH"] = "/usr/bin:/bin"
             worker = asyncio.create_task(self._refresh(env, operation))
             cancelled = False
+            refusal = None
             try:
                 done, _ = await asyncio.wait({worker}, timeout=self.timeout)
                 if not done:
                     raise asyncio.TimeoutError
                 return worker.result()
+            except WriteRejected as exc:
+                refusal = exc
+                raise
             except asyncio.CancelledError:
                 cancelled = True
                 raise
             finally:
-                await finish(self._cleanup(worker, env), cancelled)
+                try:
+                    await finish(self._cleanup(worker, env), cancelled)
+                except Exception:
+                    # A logout error cannot turn an observed rejection into a write.
+                    if refusal is not None:
+                        refusal.cleanup_failed = True
+                        raise refusal from None
+                    raise
 
 
 class Mutation:
@@ -215,8 +268,7 @@ class Mutation:
     def check_collection(self, collections):
         scope, = (c for c in collections if c["id"] == self.args["collection_id"]
                   and c.get("organizationId") == self.args["organization_id"])
-        if not projection.writable(scope):
-            raise PermissionError
+        projection.check_write_flags(scope)
 
     async def execute(self, env, binary, rows):
         if not isinstance(rows, list):
@@ -237,8 +289,7 @@ class Mutation:
             return
         command = ("create", "item") if self.key is None else ("edit", "item", self.key)
         encoded = base64.b64encode(json.dumps(self.expected, allow_nan=False).encode()) + b"\n"
-        output = await run(env, binary, *command, payload=encoded, on_spawn=self.mark_submitted)
-        receipt = json.loads(output, object_pairs_hook=unique)
+        receipt = await run(env, binary, *command, payload=encoded, on_spawn=self.mark_submitted)
         key = receipt["id"]
         if not re.fullmatch(ID["pattern"], key) or key.startswith("-"):
             raise ValueError

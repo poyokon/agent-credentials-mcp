@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 import time
+import unittest
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -14,9 +15,62 @@ else:
 
 sys.path.insert(0, str(wire.ROOT / "src"))
 from agent_credentials_mcp.launcher import load
+from agent_credentials_mcp import bitwarden, projection
+from agent_credentials_mcp.service import Failure, WriteRejected
 
 FULL = ["config", "keychain", "login", "status", "sync", "post",
         "list-collections", "list-items", "logout"]
+
+
+class WriteEvidence(unittest.TestCase):
+    def test_exact_boolean_permissions(self):
+        self.assertTrue(projection.writable(dict(readOnly=False, hidePasswords=False)))
+        self.assertFalse(projection.writable({}))
+        self.assertIsNone(projection.item_access({}))
+        for flag in ("readOnly", "hidePasswords"):
+            for val in (None, 0, 1, "false", "", {}, [], True):
+                c = dict(readOnly=False, hidePasswords=False)
+                c[flag] = val
+                self.assertFalse(projection.writable(c))
+        for flag in ("edit", "viewPassword"):
+            for val in (None, 0, 1, "true", "", {}, [], False):
+                item = dict(edit=True, viewPassword=True)
+                item[flag] = val
+                self.assertIsNot(projection.item_access(item), True)
+
+    def test_defer_only_absent_flags_without_claiming_write_access(self):
+        for item, keys, access in ((False, ("readOnly", "hidePasswords"), projection.collection_access),
+                                   (True, ("edit", "viewPassword"), projection.item_access)):
+            for key in keys:
+                with self.subTest(key=key):
+                    for partial in ({}, {key: item}):
+                        self.assertIsNone(access(partial))
+                        with self.assertRaises(projection.UnknownPermissions):
+                            projection.require_write(access(partial), item=item)
+                        projection.check_write_flags(partial, item=item)
+                    self.assertIs(access({key: not item}), False)
+                    with self.assertRaises(PermissionError) as denied:
+                        projection.check_write_flags({key: not item}, item=item)
+                    self.assertNotIsInstance(denied.exception, projection.UnknownPermissions)
+                    for invalid in (None, 0, 1, "true", "false", [], {}):
+                        with self.assertRaises(projection.UnknownPermissions):
+                            projection.check_write_flags({key: invalid}, item=item)
+
+    def test_only_definitive_responses_are_rejections(self):
+        message = "No rights to modify the collection"
+        denial = dict(success=False, message=message)
+        for code, reply in [(0, denial), (2, denial), (-9, denial), (1, dict(denial, success=0)),
+                            (1, dict(denial, data={"id": wire.MARK})),
+                            (1, dict(denial, message=message + " " + wire.MARK)),
+                            (1, dict(denial, debug=wire.MARK)), (1, dict(message=message))]:
+            with self.assertRaises(RuntimeError):
+                bitwarden.write_response(code, json.dumps(reply).encode())
+        for raw in [b"", b"Forbidden", b'{"success":true,"success":false,"message":"Forbidden"}']:
+            with self.assertRaises(ValueError):
+                bitwarden.write_response(1, raw)
+        with self.assertRaises(WriteRejected) as raised:
+            bitwarden.write_response(1, b'{"success":false,"message":"Forbidden"}')
+        self.assertIs(raised.exception.reason, Failure.FORBIDDEN)
 
 
 class CliHarness(wire.WireHarness):
@@ -51,6 +105,33 @@ class CliHarness(wire.WireHarness):
 
 
 class Controlled(CliHarness):
+    def test_discovery_wire_and_single_fresh_session(self):
+        self.config["collection_guides"] = [dict(wire.BASE, organization_name="Team",
+                                                 name="Demo", placement="Public guide")]
+        self.fault.write_text("missing-readOnly")
+        self.start()
+        tools = {t["name"]: t["inputSchema"] for t in self.rpc("tools/list")["result"]["tools"]}
+        self.assertEqual(tools["credentials_list_collections"]["required"], [])
+        self.assertEqual(tools["credentials_search"]["required"], [])
+        self.assertTrue(wire.BASE.keys() <= set(tools["credentials_get_metadata"]["required"]))
+
+        def invoke(name, **args):
+            result = self.rpc("tools/call", {"name": "credentials_" + name, "arguments": args})["result"]
+            self.assertFalse(result["isError"])
+            return json.loads(result["content"][0]["text"])
+
+        listed = invoke("list_collections")
+        self.assertEqual(listed["collections"], [
+            dict(wire.BASE, organization_name="Team", name="Demo", placement="Public guide",
+                 policy_record_create=False, policy_record_search=False, server_write="unknown",
+                 login_import_configured=False)])
+        stages = FULL[:4] + ["force", "post", "list-collections", "list-organizations"]
+        self.assertEqual(self.stages(), stages + ["logout"])
+        self.assertEqual(invoke("search", query="hidden")["total"], 0)
+        self.assertEqual(self.stages(), stages + ["logout"] + stages + ["list-items", "logout"])
+        self.assertEqual(invoke("search", query="mail")["items"], [
+            dict(wire.BASE, organization_name="Team", name="Demo", item_id="one", label="Demo mail")])
+
     def reject(self, **changes):
         self.path.write_text(json.dumps({**self.config, **changes}))
         with self.assertRaises((ValueError, OSError, KeyError, TypeError)):
@@ -304,6 +385,85 @@ class Controlled(CliHarness):
         self.assertNotIn("edit", self.stages())
         self.assertNotIn("create", self.stages())
 
+    def test_omitted_flags_defer_only_the_authorized_write(self):
+        self.enable_writes()
+        with self.running():
+            revision = "2026-01-01T00:00:00Z"
+            for fault in ("missing-readOnly", "missing-hidePasswords", "missing-edit",
+                          "missing-viewPassword", "omit-flags"):
+                with self.subTest(fault=fault):
+                    self.fault.write_text(fault)
+                    expected = ("ItemPermissionsUnknown" if fault in ("missing-edit", "missing-viewPassword")
+                                else "CollectionPermissionsUnknown")
+                    check = self.call("credentials_check_access", item_id="one", action="update")
+                    self.assertTrue(check["isError"])
+                    self.assertEqual(check["content"][0]["text"], expected)
+                    self.assertEqual(self.data("get_metadata", item_id="one")["revision_date"], revision)
+                    updated = self.data("update", item_id="one", name=fault,
+                                        expected_revision_date=revision)
+                    revision = updated["revision_date"]
+                    self.assertEqual(self.stored("one")["login"]["password"], wire.MARK)
+            self.assertEqual(self.stages().count("edit"), 5)
+            self.assertEqual(self.stages().count("force"), 10)
+
+    def test_omissions_never_override_denial_invalid_flags_or_redaction(self):
+        self.enable_writes()
+        with self.running():
+            target = dict(item_id="one", expected_revision_date="2026-01-01T00:00:00Z")
+            for fault, reason in (("invalid-flags", "CollectionPermissionsUnknown"),
+                                  ("omit-flags-invalid-item", "ItemPermissionsUnknown"),
+                                  ("omit-flags-no-edit", "Unavailable"),
+                                  ("omit-flags-no-view", "Unavailable"),
+                                  ("omit-flags-redacted", "ItemPermissionsUnknown"),
+                                  ("omit-flags-redacted-field", "ItemPermissionsUnknown")):
+                with self.subTest(fault=fault):
+                    self.fault.write_text(fault)
+                    result = self.call("credentials_update", name="New", **target)
+                    self.assertTrue(result["isError"])
+                    self.assertEqual(result["content"][0]["text"], reason)
+            self.fault.write_text("omit-flags")
+            self.assertEqual(self.call("credentials_update", **target, name="Demo build")
+                             ["content"][0]["text"], "Conflict")
+            self.assertEqual(self.call("credentials_update", name="new", item_id="one",
+                                       expected_revision_date="stale")["content"][0]["text"], "StaleRevision")
+            self.assertEqual(self.call("credentials_update", name="new", **dict(target, item_id="mixed")),
+                             self.denied())
+        self.assertNotIn("edit", self.stages())
+
+    def test_permissions_omitted_only_on_readback(self):
+        self.enable_writes()
+        self.fault.write_text("verify-missing-readOnly")
+        with self.running():
+            created = self.data("create", name="New", username=wire.MARK, password=wire.MARK)
+            self.assertEqual(created["status"], "created")
+        self.assertEqual(self.stages().count("create"), 1)
+        self.assertEqual(self.stages().count("force"), 2)
+
+    def test_explicit_rejection_only_on_write(self):
+        self.enable_writes()
+        with self.running():
+            for fault, expected in (("deny-item", "ItemWriteDenied"),
+                                    ("deny-collection", "CollectionWriteDenied"),
+                                    ("deny-with-logout-error", "CollectionWriteDenied"),
+                                    ("deny-unknown", "Uncertain"), ("deny-ambiguous", "Uncertain"),
+                                    ("deny-login", "Unavailable")):
+                with self.subTest(fault=fault):
+                    self.log.write_text("")
+                    self.fault.write_text("omit-flags-" + fault)
+                    result = self.call("credentials_delete", item_id="one",
+                                       expected_revision_date="2026-01-01T00:00:00Z")
+                    self.assertTrue(result["isError"])
+                    self.assertEqual(result["content"][0]["text"], expected)
+                    self.assertEqual(self.stages().count("delete"), int(fault != "deny-login"))
+                    audit = self.receive(self.proc.stderr)
+                    expected_audit = {"deny-with-logout-error": "write_rejected_cleanup_failed",
+                                      "deny-login": "denied", "deny-item": "write_rejected",
+                                      "deny-collection": "write_rejected"}.get(fault, "uncertain")
+                    self.assertEqual(audit, dict(action="delete", outcome=expected_audit))
+                    self.assertEqual(self.stages().count("login"), 1)
+                    self.assertEqual(self.stages().count("logout"), 1)
+                    self.assertFalse((self.root / "submitted").exists())
+
     def test_serial_writes_concurrent_reads(self):
         self.enable_writes()
         with self.running():
@@ -328,7 +488,8 @@ class Controlled(CliHarness):
     def test_uncertain(self):
         self.enable_writes()
         for fault in ("edit", "logout", "verify-login", "verify-sync", "verify-logout",
-                      "verify-readOnly", "wrong-value", "wrong-scope", "wrong-version", "lost",
+                      "verify-readOnly", "verify-deny-login", "verify-invalid-flags",
+                      "wrong-value", "wrong-scope", "wrong-version", "lost",
                       "hang-edit", "hang-logout", "cancel", "cancel-verify"):
             self.config["timeout"] = 2 if fault == "hang-edit" else 6
             with self.subTest(fault=fault), self.running():
