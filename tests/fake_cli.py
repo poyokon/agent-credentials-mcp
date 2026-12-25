@@ -15,6 +15,9 @@ fault = (root / "fault").read_text()
 store = root / "synthetic.json"
 if fault.startswith("verify-") and (root / "submitted").exists():
     fault = fault.removeprefix("verify-")
+omit_flags = fault.startswith("omit-flags")
+if omit_flags:
+    fault = fault.removeprefix("omit-flags").removeprefix("-")
 args = sys.argv[1:]
 mark = "FAKE-SECRET-MARKER"
 account = "reader@vault.invalid"
@@ -30,6 +33,7 @@ commands = {
     "login": ["login", account, "--passwordenv", "BW_RO_PASSWORD", "--raw"],
     "status": ["status"], "post": ["status"], "sync": ["sync"],
     "list-items": ["list", "items"], "list-collections": ["list", "collections"],
+    "list-organizations": ["list", "organizations"],
     "logout": ["logout"],
     "create": ["create", "item"],
     "edit": ["edit", "item", args[-1]],
@@ -70,7 +74,9 @@ def check():
     # Python and macOS can add locale keys even to an empty environment.
     assert not os.environ.keys() - {"HOME", "TMPDIR", "BITWARDENCLI_APPDATA_DIR", "PATH",
                                     "LC_CTYPE", "__CF_USER_TEXT_ENCODING",
-                                    "BW_SESSION", "BW_RO_PASSWORD"}
+                                    "BW_SESSION", "BW_RO_PASSWORD", "BW_RESPONSE"}
+    if "BW_RESPONSE" in os.environ:
+        assert os.environ["BW_RESPONSE"] == "true" and stage in ("create", "edit", "delete", "restore")
     assert os.getenv("BW_RO_PASSWORD") == (mark + "-pw" if stage == "login" else None)
     if stage == "logout":
         assert os.getenv("BW_SESSION") in (None, mark + "-session")
@@ -93,9 +99,12 @@ if fault == "hang-" + stage:
     time.sleep(30)
     sys.exit(4)
 record("force" if args == ["sync", "--force"] else stage)
-if fault == stage:
+if fault == stage or (fault == "deny-with-logout-error" and stage == "logout"):
     print(mark)
     sys.exit(3)
+if stage == "login" and fault == "deny-login":
+    print(json.dumps(dict(success=False, message="No rights to modify the collection")))
+    sys.exit(1)
 if stage == "keychain":
     print(mark + "-pw")
 elif stage == "login":
@@ -111,11 +120,24 @@ elif stage == "sync":
     (home / "synced").touch()
     if "--force" in args:
         (home / "forced").touch()
+elif stage == "list-organizations":
+    print(json.dumps([dict(id="org-a", name="Team", key=mark), dict(id="org-b", name=mark)]))
 elif stage == "list-collections":
     scope = dict(id="blue", name="Demo", organizationId="org-a", extra=mark,
                  readOnly=fault == "readOnly", hidePasswords=fault == "hidePasswords")
+    if fault in ("missing-readOnly", "missing-hidePasswords"):
+        del scope[fault.split("-")[1]]
+    if fault == "invalid-flags":
+        scope.update(readOnly=0, hidePasswords="false")
+    if omit_flags:
+        del scope["readOnly"], scope["hidePasswords"]
     count = {"ambiguous": 2, "absent": 0}.get(fault, 1)
-    print(json.dumps([scope] * count + [dict(scope, id="green")]))
+    other = dict(scope, id="green")
+    if fault == "missing-destination":
+        del other["readOnly"]
+    if fault == "readonly-destination":
+        other["readOnly"] = True
+    print(json.dumps([scope] * count + [other]))
 elif stage == "list-folders":
     print(json.dumps([dict(id="fixture-folder")]))
 elif stage == "get":
@@ -144,12 +166,38 @@ elif stage == "list-items":
     ]
     if store.exists():
         rows = json.loads(store.read_text())
+    for item in rows:
+        item.setdefault("edit", True)
+        item.setdefault("viewPassword", True)
+        if fault in ("missing-edit", "missing-viewPassword"):
+            del item[fault.split("-")[1]]
+        if omit_flags:
+            del item["edit"], item["viewPassword"]
+        if fault in ("no-edit", "no-view"):
+            item["edit" if fault == "no-edit" else "viewPassword"] = False
+        if fault == "invalid-item":
+            item["viewPassword"] = None
+        if item["id"] == "one" and fault == "redacted":
+            item["login"].update(password=None, totp=None)
+        if item["id"] == "one" and fault == "redacted-field":
+            item["fields"] = [dict(name="private", type=1, value=None)]
     if fault == "missing-type":
         rows[-2].pop("type", None)
     if (home / "forced").exists():
         (home / "rows").write_text(json.dumps(rows))
     print(json.dumps([r for r in rows if bool(r.get("deletedDate")) == ("--trash" in args)]))
 elif stage in ("create", "edit", "delete", "restore"):
+    if fault.startswith("deny-"):
+        reason = {"deny-collection": "No rights to modify the collection",
+                  "deny-with-logout-error": "No rights to modify the collection",
+                  "deny-item": "You do not have permission to edit this item",
+                  "deny-unknown": mark + " No rights to modify the collection",
+                  "deny-ambiguous": "No rights to modify the collection"}[fault]
+        reply = dict(success=False, message=reason)
+        if fault == "deny-ambiguous":
+            reply["data"] = dict(id=mark)
+        print(json.dumps(reply))
+        sys.exit(1)
     rows = json.loads((home / "rows").read_text())
     if stage in ("delete", "restore") or args[1] != "item":
         key = args[2] if args[1] == "item-collections" else args[-1]
@@ -176,7 +224,10 @@ elif stage in ("create", "edit", "delete", "restore"):
         if row.get("notes") == "":
             row["notes"] = None
         row["revisionDate"] = str(time.time_ns())
-        print(json.dumps(row))
+        if not os.getenv("BW_RESPONSE"):
+            print(json.dumps(row))
+    if os.getenv("BW_RESPONSE"):
+        print(json.dumps(dict(success=True, data=row)))
     (root / "submitted").touch()
     if fault == "drop-data":
         row["card"].pop("code")

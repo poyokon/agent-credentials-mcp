@@ -17,11 +17,15 @@ PRIVATE = {
                     "licenseNumber".split()),
     "sshKey": {"privateKey", "publicKey", "keyFingerprint"},
 }
-READS = delivery.ACTIONS | {"record_search", "record_detail", "ssh_public"}
+IMPORTS = {"login_sources", "login_preview", "login_import"}
+READS = delivery.ACTIONS | {"run_job", "record_search", "record_detail", "ssh_public", "login_preview", "login_sources"}
 WRITES = {"field_set", "attachment_add", "favorite_set", "folder_set", "collection_move",
-          "ssh_import", "ssh_rotate", "record_create", "record_update", "record_copy", "record_trash", "record_restore"}
+          "ssh_import", "ssh_rotate", "record_create", "record_update", "record_copy", "record_trash",
+          "record_restore", "login_import"}
 ACTIONS = READS | WRITES
-CREATES = {"record_create", "record_copy"}
+CREATES = {"record_create", "record_copy", "login_import"}
+# These commands send IDs or attachment bytes, never a serialized item.
+PARTIAL_WRITES = {"collection_move", "attachment_add", "record_trash", "record_restore"}
 
 
 def kind(row):
@@ -140,9 +144,9 @@ class Operation:
     def check_scope(self, collections, collection):
         scope, = (c for c in collections if c["id"] == collection
                   and c.get("organizationId") == self.args["organization_id"])
-        if self.action in WRITES and not projection.writable(scope):
-            raise PermissionError
-        if self.action in delivery.ACTIONS | {"ssh_public"} and scope.get("hidePasswords", False) is not False:
+        if self.action in WRITES | IMPORTS:
+            projection.check_write_flags(scope)
+        if self.action in delivery.ACTIONS | {"run_job", "ssh_public"} and scope.get("hidePasswords", False) is not False:
             raise PermissionError
 
     def trash(self):
@@ -182,11 +186,24 @@ class Operation:
             if not self.visible(original):
                 raise PermissionError
             info = summary(original)
+            if action in WRITES:
+                projection.check_item_write(original, full_payload=action not in PARTIAL_WRITES)
             if action != "record_detail" and (
                     original.get("viewPassword") is False or original.get("reprompt")
-                    or original.get("archivedDate")
-                    or action in WRITES and original.get("edit") is False):
+                    or original.get("archivedDate")):
                 raise PermissionError
+            if action == "run_job":
+                if original.get("viewPassword", True) is not True:
+                    raise PermissionError
+                password = delivery.extract("use_password", original, kind(original), {})
+                data = {"password": password}
+                if self.values == "login":
+                    username = original["login"]["username"]
+                    if (not isinstance(username, str) or not username.strip()
+                            or not username.isprintable() or len(username.encode()) > 512):
+                        raise ValueError
+                    data["username"] = username
+                return data
             if action in delivery.ACTIONS:
                 return delivery.extract(action, original, kind(original), self.values)
             if action.startswith("ssh_") and kind(original) != "sshKey":
@@ -353,8 +370,7 @@ class Operation:
             return
         cmd = ("create", "item") if self.key is None else ("edit", "item", self.key)
         payload = base64.b64encode(json.dumps(self.expected, allow_nan=False).encode()) + b"\n"
-        raw = await run(env, binary, *cmd, payload=payload, on_spawn=self.mark_submitted)
-        receipt = json.loads(raw, object_pairs_hook=unique)
+        receipt = await run(env, binary, *cmd, payload=payload, on_spawn=self.mark_submitted)
         key = identifier(receipt["id"])
         if self.key is None:
             if any(r["id"] == key for r in rows):

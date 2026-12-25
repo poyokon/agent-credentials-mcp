@@ -8,7 +8,7 @@ from enum import Enum
 from functools import cached_property
 from typing import Optional
 
-from . import delivery, maintenance, records
+from . import delivery, discovery, maintenance, projection, records, sources
 
 PREFIX = "credentials_"
 
@@ -17,13 +17,30 @@ class Failure(Enum):
     CONFLICT = "Conflict"
     STALE = "StaleRevision"
     UNCERTAIN = "Uncertain"
+    COLLECTION_UNKNOWN = "CollectionPermissionsUnknown"
+    ITEM_UNKNOWN = "ItemPermissionsUnknown"
+    COLLECTION_DENIED = "CollectionWriteDenied"
+    ITEM_DENIED = "ItemWriteDenied"
+    FORBIDDEN = "PermissionDenied"
+
+
+class WriteRejected(Exception):
+    """Only a definitive, classified refusal of the mutation itself."""
+
+    def __init__(self, reason):
+        if reason not in (Failure.COLLECTION_DENIED, Failure.ITEM_DENIED, Failure.FORBIDDEN):
+            raise ValueError
+        self.reason = reason
+        self.cleanup_failed = False
+        super().__init__(reason.value)
 
 
 WRITES = frozenset({"create", "update", "rotate_password", "delete"})
 ITEM_ACTIONS = frozenset({"get_metadata", "update", "rotate_password", "delete"})
 WRITES |= records.WRITES
-ITEM_ACTIONS |= records.ACTIONS - {"record_search", "record_create"}
+ITEM_ACTIONS |= records.ACTIONS - {"record_search", "record_create"} - records.IMPORTS
 DESCRIPTIONS = {
+    "run_job": "Run a registered read-only job for an exact login and purpose. Returns approved business metrics and rows only. No command, endpoint or secret arguments.",
     **{op: "One use by a pre-bound silent consumer. Never retry. No secret output."
        for op in sorted(delivery.ACTIONS)},
     "field_set": "Upsert one private field by admin input_ref.",
@@ -34,17 +51,20 @@ DESCRIPTIONS = {
     "ssh_public": "Return only derived Ed25519 public key and fingerprint.",
     "ssh_rotate": "Generate and rotate Ed25519 in the vault only.",
     "ssh_import": "Replace Ed25519 via private input_ref in the vault only.",
-    "record_search": "Filter public labels by record_type and trash state.",
+    "record_search": "Search active public labels across authorized collections with query alone. Returns scope names and IDs. Optional record_type. Supply both IDs for browsing or trash.",
     "record_detail": "Presence flags only. No secret values.",
     "record_create": "Create from an admin-bound input_ref. Name must be public.",
+    "login_sources": "List public source aliases and temporary entry handles in authorized directories for this collection.",
+    "login_preview": "Check an approved local login and duplicates. Returns a temporary preview ID only with public metadata.",
+    "login_import": "Create one approved login from an unchanged preview. Never retry an uncertain write.",
     "record_update": "Rename or apply an admin-bound private patch.",
     "record_copy": "Copy to a new public name within the same collection.",
     "record_trash": "Soft delete at the expected revision.",
     "record_restore": "Restore an exclusively scoped trashed record.",
     "status": "Verify a fresh session for one authorized collection.",
     "sync": "Synchronize an isolated session. No persistent state.",
-    "list_collections": "Describe the single authorized collection by exact IDs.",
-    "search": "Match public labels. Offset counts visible matches only.",
+    "list_collections": "Start here with {} to discover authorized organizations, collections, IDs, placement guidance and policy flags. Optional query filters names or guidance. Both IDs return the legacy single collection.",
+    "search": "Search active public labels with query alone across authorized collections, or browse by both IDs. Offset counts visible matches only.",
     "get_metadata": "Return public metadata for a single visible item.",
     "check_access": "Check one action in scope. Supply item_id for item-specific actions.",
     "create": "Create a login with a public label. Never returns the password.",
@@ -67,6 +87,7 @@ FIELDS = {
 }
 VERSIONED = {"item_id": ID, "expected_revision_date": {**TEXT, "pattern": r"\S"}}
 EXTRA = {
+    "list_collections": {"query": {"type": "string", "maxLength": 128}},
     "create": {**FIELDS, "password": PASSWORD},
     "update": {**VERSIONED, **FIELDS,
                "notes": dict(FIELDS["notes"], type=["string", "null"]),
@@ -86,7 +107,10 @@ EXTRA = {
 
 
 KIND = {"type": "string", "enum": sorted(records.TYPES)}
+SOURCE = {"source_ref": ID, "entry": ID, "name": FIELDS["name"]}
 EXTRA.update({op: {"item_id": ID, "ticket": ID, "purpose": ID} for op in delivery.ACTIONS},
+    run_job={"item_id": ID, "purpose": ID},
+    login_sources={"source_ref": ID}, login_preview=SOURCE, login_import={**SOURCE, "preview_id": ID},
     favorite_set={**VERSIONED, "favorite": {"type": "boolean"}},
     collection_move={**VERSIONED, "destination_id": ID},
     **{k: {**VERSIONED, "input_ref": ID} for k in ("field_set", "attachment_add", "folder_set")},
@@ -99,6 +123,8 @@ EXTRA.update({op: {"item_id": ID, "ticket": ID, "purpose": ID} for op in deliver
     record_trash=VERSIONED, record_restore=VERSIONED,
 )
 REQUIRED = {**{op: ["ticket", "purpose"] for op in delivery.ACTIONS},
+            "run_job": ["purpose"],
+            "login_preview": list(SOURCE), "login_import": [*SOURCE, "preview_id"],
             "favorite_set": ["favorite"], "collection_move": ["destination_id"],
             "field_set": ["input_ref"], "attachment_add": ["input_ref"], "folder_set": ["input_ref"],
             "ssh_import": ["input_ref"], "record_create": ["name", "record_type"], "record_copy": ["name"]}
@@ -109,6 +135,16 @@ def schema(action):
     if action in ITEM_ACTIONS:
         required.append("item_id")
     constraints = {}
+    if action in discovery.ACTIONS:
+        required = []
+        constraints = {"if": {"required": ["collection_id"]},
+                       "then": {"required": ["organization_id"]}}
+        if action == "list_collections":
+            constraints["then"]["not"] = {"required": ["query"]}
+        else:
+            constraints["else"] = {"required": ["query"],
+                                   "properties": {"query": {"pattern": r"\S"},
+                                                  "trashed": {"const": False}}}
     if action in WRITES & ITEM_ACTIONS:
         required.append("expected_revision_date")
     if action == "record_create":
@@ -140,7 +176,7 @@ def schema(action):
 TOOLS = {PREFIX + action: {"name": PREFIX + action, "description": description,
                            "inputSchema": schema(action),
                            "annotations": {"readOnlyHint": action not in WRITES | delivery.ACTIONS,
-                                           "openWorldHint": action in delivery.ACTIONS,
+                                           "openWorldHint": action in delivery.ACTIONS or action == "run_job",
                                            **({"destructiveHint": action != "create",
                                                "idempotentHint": False} if action in WRITES | delivery.ACTIONS else {})}}
          for action, description in DESCRIPTIONS.items()}
@@ -173,20 +209,26 @@ def validate(action, args):
             raise ValueError
         elif "enum" in rule and value not in rule["enum"]:
             raise ValueError
+    if action in discovery.ACTIONS:
+        if "collection_id" in args:
+            if "organization_id" not in args or (action == "list_collections" and "query" in args):
+                raise ValueError
+        elif action != "list_collections" and (not args.get("query", "").strip() or args.get("trashed")):
+            raise ValueError
     if action == "record_update" and not {"name", "input_ref"}.intersection(args):
         raise ValueError
     if action == "check_access" and ("item_id" in args) != (args["action"] in ITEM_ACTIONS):
         raise ValueError
     if action == "record_create" and args["record_type"] not in ("login", "sshKey") and "input_ref" not in args:
         raise ValueError
-    if action in WRITES:
+    if action in WRITES | records.IMPORTS:
         maintenance.validate_fields(action, args)
 
 
 def project(snapshot, org, collection, action, target, args, allowed=None):
     match, = (c for c in snapshot.collections if (c.org, c.key) == (org, collection))
-    if target in WRITES and not match.writable:
-        raise PermissionError
+    if target in WRITES:
+        projection.require_write(match.writable)
     if target in ITEM_ACTIONS or action == "search":
         # Require exclusive membership even if a future grant covers more scopes.
         visible = (i for i in snapshot.items
@@ -196,6 +238,8 @@ def project(snapshot, org, collection, action, target, args, allowed=None):
             item, = (row for row in visible if row.key == args["item_id"])
             if target in WRITES and not item.is_login:
                 raise PermissionError
+            if target in WRITES:
+                projection.require_write(item.writable, item=True)
             if not isinstance(item.revision_date, str) or not item.revision_date.strip():
                 raise ValueError
             if action == "get_metadata":
@@ -233,6 +277,9 @@ class Service:
     backend: object
     inputs: Optional[dict] = None
     consumers: Optional[dict] = None
+    catalog: Optional[sources.Catalog] = None
+    jobs: Optional[object] = None
+    guides: Optional[dict] = None
 
     def __post_init__(self):
         object.__setattr__(self, "grants", frozenset(self.grants))
@@ -259,6 +306,11 @@ class Service:
 
     def tools(self):
         allowed = {g[3] for g in self.grants if g[0] == self.subject}
+        if not self.jobs or "use_password" not in allowed:
+            allowed.discard("run_job")
+        for action in records.IMPORTS:
+            if not self.catalog or not self.catalog.enabled(self.subject, self.grants, action):
+                allowed.discard(action)
         return [tool for name, tool in TOOLS.items()
                 if name.removeprefix(PREFIX) not in (WRITES | records.ACTIONS) - allowed]
 
@@ -274,6 +326,11 @@ class Service:
             if not self.subject or action == "unknown":
                 raise PermissionError
             validate(action, args)
+            if action in discovery.ACTIONS and "collection_id" not in args:
+                request = discovery.Request(self, action, args)
+                result = await self.backend.discover(request)
+                outcome = "ok"
+                return result
             org, collection = args["organization_id"], args["collection_id"]
             target = args.get("action", action)
             item_id = args.get("item_id")
@@ -288,11 +345,26 @@ class Service:
             if action in WRITES or action in records.ACTIONS:
                 try:
                     async with self.write_lock:
-                        if action in delivery.ACTIONS:
+                        if action == "run_job":
+                            self.authorize(org, collection, "use_password", item_id)
+                            if not self.jobs:
+                                raise PermissionError
+                            task, program = self.jobs.resolve(self.subject, args)
+                            op = records.Operation(action, args, task["fields"])
+                            data = await self.backend.perform(op)
+                            result = await self.jobs.run(task, program, data)
+                        elif action in delivery.ACTIONS:
                             binding = delivery.authorize(self.consumers, self.subject, action, args)
                             op = records.Operation(action, args, binding)
                             secret = await self.backend.perform(op)
                             result = await delivery.consume(self.consumers, binding, args["ticket"], secret)
+                        elif action in records.IMPORTS:
+                            self.authorize(org, collection, "record_create", None)
+                            self.authorize(org, collection, "login_preview", None)
+                            if not self.catalog:
+                                raise PermissionError
+                            op = self.catalog.operation(action, args)
+                            result = await self.backend.perform(op)
                         elif action in records.ACTIONS:
                             values = self.private_input(action, args)
                             op = records.Operation(action, args, values,
@@ -312,6 +384,12 @@ class Service:
                 result = project(snapshot, org, collection, action, target, args, allowed)
             outcome = "ok"
             return result
+        except projection.UnknownPermissions as exc:
+            outcome = "permissions_unknown"
+            return Failure.ITEM_UNKNOWN if exc.args == ("item",) else Failure.COLLECTION_UNKNOWN
+        except WriteRejected as exc:
+            outcome = "write_rejected_cleanup_failed" if exc.cleanup_failed else "write_rejected"
+            return exc.reason
         except asyncio.CancelledError:
             outcome = "cancelled"
             raise

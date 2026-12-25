@@ -5,6 +5,9 @@ from urllib.parse import urlsplit
 
 from .backend import Collection, Item, LoginMetadata, Snapshot
 
+COLLECTION_FLAGS = ("readOnly", "hidePasswords")
+ITEM_FLAGS = ("edit", "viewPassword")
+
 
 def origin(value):
     if not isinstance(value, str) or any(ord(c) < 33 or c == "\\" for c in value):
@@ -82,6 +85,7 @@ def items(rows):
                                  bool(row.get("notes")), hosts(login.get("uris")))
         yield Item(org, frozenset(ids), public_text(row["id"]), public_text(row["name"]),
                    metadata=metadata, is_login=is_login(row),
+                   writable=item_access(row),
                    revision_date=row.get("revisionDate"))
 
 
@@ -91,12 +95,62 @@ def is_login(row):
 
 
 def writable(collection):
-    return all(collection.get(key, False) is False for key in ("readOnly", "hidePasswords"))
+    return collection_access(collection) is True
+
+
+class UnknownPermissions(PermissionError):
+    """A permitted request lacks explicit CLI permission evidence."""
+
+
+def collection_access(collection):
+    flags = tuple(collection.get(key) for key in COLLECTION_FLAGS)
+    if any(value is True for value in flags):
+        return False
+    return True if all(value is False for value in flags) else None
+
+
+def item_access(row):
+    flags = tuple(row.get(key) for key in ITEM_FLAGS)
+    if any(value is False for value in flags):
+        return False
+    return True if all(value is True for value in flags) else None
+
+
+def require_write(access, *, item=False):
+    """A positive permission report requires actual evidence."""
+    if access is None:
+        raise UnknownPermissions("item" if item else "collection")
+    if access is not True:
+        raise PermissionError
+
+
+def check_write_flags(row, *, item=False):
+    """Defer omitted CLI flags to the server only for a locally authorized operation."""
+    access = item_access(row) if item else collection_access(row)
+    keys = ITEM_FLAGS if item else COLLECTION_FLAGS
+    if access is None and all(key not in row or type(row[key]) is bool for key in keys):
+        return
+    require_write(access, item=item)
+
+
+def check_item_write(row, *, full_payload):
+    check_write_flags(row, item=True)
+    if not full_payload or row.get("viewPassword") is True:
+        return
+    # bw can null the login password, TOTP and hidden fields without exporting
+    # viewPassword. Never serialize that ambiguous projection as a replacement.
+    if is_login(row):
+        password = row["login"].get("password")
+        if not isinstance(password, str) or not password:
+            raise UnknownPermissions("item")
+    for field in row.get("fields") or ():
+        if field.get("type") == 1 and (not isinstance(field.get("value"), str) or not field["value"]):
+            raise UnknownPermissions("item")
 
 
 def snapshot(collections, rows):
     if not isinstance(collections, list) or not isinstance(rows, list):
         raise ValueError
     scopes = tuple(Collection(public_text(c["organizationId"]), public_text(c["id"]),
-                              public_text(c["name"]), writable(c)) for c in collections)
+                              public_text(c["name"]), collection_access(c)) for c in collections)
     return Snapshot(scopes, tuple(items(rows)), "bitwarden-cli")

@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agent_credentials_mcp.backend import MockBackend, CANARY
 from agent_credentials_mcp.service import Service, Failure
-from agent_credentials_mcp import records
+from agent_credentials_mcp import projection, records
 
 BASE = dict(organization_id="org-a", collection_id="blue")
 
@@ -81,9 +81,30 @@ class Records(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(reply["generated"])
         self.assertTrue(self.adapter._rows[login["item_id"]]["login"]["password"] != before)
 
+    async def test_omitted_visibility_never_serializes_a_redacted_record(self):
+        row = dict(id="one", type=1, name="public", revisionDate="v1",
+                   organizationId="org-a", collectionIds=["blue"])
+        args = dict(BASE, item_id="one", expected_revision_date="v1")
+        for fields in (dict(login={}), dict(login={"password": None, "totp": None}),
+                       dict(login={"password": ""}), dict(login={"password": CANARY},
+                                                          fields=[dict(type=1, value=None)])):
+            for action in ("record_update", "record_copy", "favorite_set"):
+                with self.subTest(action=action), self.assertRaises(projection.UnknownPermissions):
+                    op = records.Operation(action, dict(args, name="new", favorite=True))
+                    await op.prepare([dict(row, **fields)], None)
+        # The trash command sends only the ID. A visible passwordless login is also safe.
+        empty = dict(row, login={"password": None})
+        await records.Operation("record_trash", args).prepare([empty], None)
+        update = records.Operation("record_update", dict(args, name="new"))
+        await update.prepare([dict(empty, viewPassword=True)], None)
+        self.assertIsNone(update.expected["login"]["password"])
+        with self.assertRaises(PermissionError):
+            await records.Operation("record_trash", args).prepare([dict(empty, edit=False)], None)
+
     async def test_hidden_field_history(self):
         prior = dict(password="earlier", lastUsedDate="before")
         old = dict(id="one", name="label", type=1, login={}, revisionDate="v1",
+                   edit=True, viewPassword=True,
                    organizationId="org-a", collectionIds=["blue"], passwordHistory=[prior],
                    fields=[dict(name="api", type=1, value=CANARY)])
         op = records.Operation("field_set", dict(BASE, item_id="one", expected_revision_date="v1"),

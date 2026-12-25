@@ -13,19 +13,29 @@ agent-credentials-mcp --config /example/admin/config.json
 
 ## 五类记录与受控使用
 
-[新增 19 个工具、输入绑定与限制](docs/records.md)涵盖查询、维护、密钥轮换、字段、附件、收藏、文件夹、集合和四类一次性使用。新动作默认关闭。模型仅传公开参数和非秘密引用，私有内容由管理员在进程外准备。库内轮换不更新外部系统。
+[工具、输入绑定与限制](docs/records.md)涵盖查询、维护、密钥轮换、字段、附件、收藏、文件夹、集合和四类一次性使用。新动作默认关闭。模型仅传公开参数和非秘密引用，私有内容由管理员在进程外准备。库内轮换不更新外部系统。
+
+[从本机导入登录记录](docs/records.md#本机登录导入)支持预授权的目录和单条来源。目录内新增文件可用 `credentials_login_sources` 直接发现。先用 `credentials_login_preview` 查重，再用 `credentials_login_import` 导入并回读，无需逐批复制密码或重载服务。
+
+[可重复的只读任务](docs/read-jobs.md)通过 `credentials_run_job` 运行管理员指定的单文件程序，支持密码或同一登录的账号与密码，返回经过字段校验的统计和业务行。独立授权，默认关闭。
+
+## 从项目名找到集合
+
+1. 调用 `credentials_list_collections({})` 获取当前主体可见的组织、集合、两级 ID 和已配置的用途说明。可传 `query` 按名称或用途筛选，可传 `organization_id` 限定组织。目录查询无需读取条目列表。
+2. 调用 `credentials_record_search({"query":"Demo"})` 或 `credentials_search({"query":"Demo"})` 在同时授予目录和对应搜索权限的集合中查询活动条目。命中项附组织和集合的名称与 ID。标题匹配只用于初筛。
+3. 根据项目归属、环境和用途选择目标。目录的 `policy_record_search`、`policy_record_create` 表示本地策略允许相应动作，搜索仍可能受条目白名单限制。`login_import_configured` 表示至少一个来源已绑定且有预览和导入授权。`server_write` 根据 CLI 的集合标记返回 allowed、denied 或 unknown，不能保证提交成功。详见[配置说明](docs/install.md#集合目录)。
 
 ## 工具
 
 下表为兼容的原 10 个工具。旧接口若需传入明文，仅限获准的可信非模型客户端。Agent 使用新增引用接口和服务端生成。
 
-所有工具都需要精确的 `organization_id` 和 `collection_id`。只接受下表列出的附加字段。所有 ID 只接受 1–64 个小写英文字母、数字、下划线或连字符。
+除目录和非空关键词搜索外，所有调用都需要精确的 `organization_id` 和 `collection_id`。传集合 ID 时必须同时传组织 ID。所有 ID 只接受 1–64 个小写英文字母、数字、下划线或连字符。
 
 | 工具 | 其他输入 | 成功内容 |
 | --- | --- | --- |
 | credentials_status | 无 | 本次后端类型和同步状态 |
 | credentials_sync | 无 | 强制同步结果，调用结束后释放会话 |
-| credentials_list_collections | 无 | 仅返回指定集合的 ID 和公开名称 |
+| credentials_list_collections | 可选 query，传两级 ID 时省略 query | 可选集合目录，传两级 ID 时保留原单集合返回格式 |
 | credentials_search | 可选 query、offset、limit | 按公开标签匹配的条目 ID、标签、可见总数和下一偏移 |
 | credentials_get_metadata | item_id | 条目 ID、公开标签和 revision_date，可附 has_password、has_totp、has_notes、uri_hosts |
 | credentials_check_access | action，查 get_metadata、update、rotate_password、delete 时必须带 item_id，其他动作禁止带 | 同时获得检查权限和目标权限才返回 allowed=true |
@@ -44,4 +54,12 @@ agent-credentials-mcp --config /example/admin/config.json
 2. name 为 1–128 个字符，不能全为空白。username 为 1–512 个非空白可打印 UTF-8 字节，password 为 1–4096 字节，notes 最多 8192 字节，均禁止 NUL。uris 最多 10 个 HTTP(S) URL，每个最多 512 字符，可含路径，禁止用户信息、查询、片段、控制字符及反斜杠。保存时使用 match=5（永不匹配）。
 3. 更新时省略字段即保留，notes 和 uris 可传 null 清空。禁止更改密码或移动条目。轮换时只有 generate=true 可指定 length（整数 16–128，默认 32）和 uppercase、lowercase、digits、symbols（布尔值，默认全开）。至少启用一类，安全随机生成的密码包含每个启用类别的字符。任何模式均不返回密码。
 
-结果在 MCP 的 `content[0].text` 中，成功为 JSON 文本。失败时 `isError=true`。Unavailable 不区分权限、目标和参数错误。Conflict 表示重复，StaleRevision 需重读版本并重新确认操作，Uncertain 表示写入可能已生效，应先人工核验，禁止自动重试。详见[安全边界](docs/security.md)。
+结果在 MCP 的 `content[0].text` 中，成功为 JSON 文本。失败时 `isError=true`。本地未授权、目标不可见或参数错误仍统一返回 Unavailable。Conflict 表示重复，StaleRevision 需重读版本并重新确认操作。
+
+| 写入结果 | 含义 |
+| --- | --- |
+| CollectionPermissionsUnknown / ItemPermissionsUnknown | 权限查询缺少证据，或操作遇到格式异常的权限字段、疑似被隐藏的待回写数据。未发写命令 |
+| CollectionWriteDenied / ItemWriteDenied / PermissionDenied | 写命令明确拒绝了集合写入、条目修改或当前操作，不回传原始错误 |
+| Uncertain | 已启动写命令，无法确认结果。先独立核验，禁止自动重试 |
+
+`credentials_check_access` 是可选查询。CLI 省略权限标记时，查询无法确认可写，目录发现和预览仍可进行。实际写入通过本地授权和数据检查后只提交一次，由服务端裁决，成功后独立同步回读。详见[安全边界](docs/security.md)。
