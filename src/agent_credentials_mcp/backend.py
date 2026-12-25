@@ -125,6 +125,30 @@ class MockBackend:
         self.root = root
         self.timeout = timeout
         self._rows = {}
+        self._personal = {"personal": dict(id="personal", name="Private", type=1,
+                          organizationId=None, collectionIds=[], revisionDate="2026-01-01T00:00:00Z",
+                          login=dict(username=CANARY, password=CANARY))}
+
+    async def personal(self, vault, action, args, move):
+        from . import personal
+
+        with TemporaryDirectory(prefix="credential-personal-", dir=self.root):
+            if action == "personal_list":
+                return personal.listing(self._personal.values(), [], args)
+            if action != "personal_move_to_org" or not move:
+                raise PermissionError
+            move.check_collection(self._collections(FIXTURE))
+            row = move.prepare(self._personal.values())
+            move.mark_submitted()
+            self._rows[row["id"]] = dict(row, organizationId=args["organization_id"],
+                                         collectionIds=[args["collection_id"]],
+                                         revisionDate=datetime.now(timezone.utc).isoformat())
+            del self._personal[row["id"]]
+
+    async def verify_move(self, move):
+        view = await self.snapshot()
+        move.check_collection(self._collections(view))
+        return await move.execute(None, None, self._records(view))
 
     def _records(self, view):
         rows = list(self._rows.values())

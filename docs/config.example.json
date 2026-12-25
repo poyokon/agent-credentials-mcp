@@ -11,5 +11,20 @@
   "bw_bin": "/example/bin/bw",
   "security_bin": "/example/bin/security",
   "timeout": 30,
-  "cleanup_timeout": 3
+  "cleanup_timeout": 3,
+  "user_approval": {
+    "mode": "macos_dialog",
+    "osascript_bin": "/usr/bin/osascript",
+    "timeout": 30
+  },
+  "personal_vault": {
+    "account": "person@vault.invalid",
+    "auth_mode": "apikey_and_password",
+    "password_source": "prompt",
+    "client_id_keychain_service": "example-personal-client-id",
+    "client_id_keychain_account": "person",
+    "client_secret_keychain_service": "example-personal-client-secret",
+    "client_secret_keychain_account": "person",
+    "allowed_actions": ["personal_list", "personal_move_to_org"]
+  }
 }

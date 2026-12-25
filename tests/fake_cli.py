@@ -21,6 +21,11 @@ if omit_flags:
 args = sys.argv[1:]
 mark = "FAKE-SECRET-MARKER"
 account = "reader@vault.invalid"
+person = (home / "person").exists() or "person" in args or "person@vault.invalid" in args
+api_login = args == ["login", "--apikey"]
+person = person or api_login or "client-id" in args
+if person:
+    account = "person@vault.invalid"
 server = "https://vault.invalid"
 stage = "keychain" if binary.name == "security" else args[0]
 if stage == "list":
@@ -35,10 +40,18 @@ commands = {
     "list-items": ["list", "items"], "list-collections": ["list", "collections"],
     "list-organizations": ["list", "organizations"],
     "logout": ["logout"],
+    "share": ["share", "mine", "org-a", base64.b64encode(b'["blue"]').decode()],
     "create": ["create", "item"],
     "edit": ["edit", "item", args[-1]],
     "delete": ["delete", "item", args[-1]],
 }
+if person:
+    commands["keychain"] = ["find-generic-password", "-s", "personal", "-a", "person", "-w"]
+if api_login:
+    commands["login"] = ["login", "--apikey"]
+commands["unlock"] = ["unlock", "--passwordenv", "BW_RO_PASSWORD", "--raw"]
+if stage == "keychain" and args[2] in ("client-id", "client-secret"):
+    commands["keychain"] = ["find-generic-password", "-s", args[2], "-a", "api", "-w"]
 if args == ["list", "items", "--trash"]:
     commands["list-items"].append("--trash")
 commands["restore"] = ["restore", "item", args[-1]]
@@ -74,13 +87,20 @@ def check():
     # Python and macOS can add locale keys even to an empty environment.
     assert not os.environ.keys() - {"HOME", "TMPDIR", "BITWARDENCLI_APPDATA_DIR", "PATH",
                                     "LC_CTYPE", "__CF_USER_TEXT_ENCODING",
-                                    "BW_SESSION", "BW_RO_PASSWORD", "BW_RESPONSE"}
+                                    "BW_SESSION", "BW_RO_PASSWORD", "BW_RESPONSE",
+                                    "BW_CLIENTID", "BW_CLIENTSECRET"}
     if "BW_RESPONSE" in os.environ:
-        assert os.environ["BW_RESPONSE"] == "true" and stage in ("create", "edit", "delete", "restore")
-    assert os.getenv("BW_RO_PASSWORD") == (mark + "-pw" if stage == "login" else None)
+        assert os.environ["BW_RESPONSE"] == "true" and stage in ("create", "edit", "delete", "restore", "share")
+    assert os.getenv("BW_CLIENTID") == (mark + "-client-id" if api_login else None)
+    assert os.getenv("BW_CLIENTSECRET") == (mark + "-client-secret" if api_login else None)
+    password = stage == "unlock" or (stage == "login" and not api_login)
+    assert os.getenv("BW_RO_PASSWORD") == (mark + "-pw" if password else None)
+    if stage == "share":
+        assert person and (home / "forced").exists() and "BW_RESPONSE" in os.environ
     if stage == "logout":
         assert os.getenv("BW_SESSION") in (None, mark + "-session")
-    elif stage in ("config", "keychain", "login"):
+    elif stage in ("config", "keychain", "login", "unlock") or (
+            stage == "status" and (home / "api-locked").exists()):
         assert "BW_SESSION" not in os.environ
     else:
         assert os.environ["BW_SESSION"] == mark + "-session"
@@ -92,6 +112,8 @@ except Exception:
     record("invalid")
     sys.exit(5)
 
+if person:
+    (home / "person").touch()
 print(mark, file=sys.stderr)
 if fault == "hang-" + stage:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -115,7 +137,12 @@ if stage == "login" and fault == "deny-login":
     print(json.dumps(dict(success=False, message="No rights to modify the collection")))
     sys.exit(1)
 if stage == "keychain":
-    print(mark + "-pw")
+    print(mark + "-" + args[2] if args[2] in ("client-id", "client-secret") else mark + "-pw")
+elif api_login:
+    (home / "api-locked").touch()
+elif stage == "unlock":
+    (home / "api-locked").unlink()
+    print(mark + "-session")
 elif stage == "login":
     print(mark + "-session")
 elif stage in ("status", "post"):
@@ -123,7 +150,7 @@ elif stage in ("status", "post"):
         "userEmail": mark if fault == stage + "-account" else account,
         "serverUrl": mark if fault == stage + "-server" else server,
         "lastSync": " " if fault == "stale" else "fixture-time",
-        "status": "locked" if fault == "locked" else "unlocked",
+        "status": "locked" if fault == "locked" or (home / "api-locked").exists() else "unlocked",
     }))
 elif stage == "sync":
     (home / "synced").touch()
@@ -148,9 +175,15 @@ elif stage == "list-collections":
         other["readOnly"] = True
     print(json.dumps([scope] * count + [other]))
 elif stage == "list-folders":
-    print(json.dumps([dict(id="fixture-folder")]))
+    print(json.dumps([dict(id="fixture-folder", name="Personal")]))
 elif stage == "get":
     sys.stdout.buffer.write((root / "fixture-file").read_bytes())
+elif stage == "share":
+    if fault == "deny-share":
+        print(json.dumps(dict(success=False, message="Forbidden")))
+        sys.exit(1)
+    (root / "submitted").touch()
+    print(json.dumps(dict(success=True)))
 elif stage == "list-items":
     if fault == "malformed":
         print(mark)
@@ -173,6 +206,18 @@ elif stage == "list-items":
              card=dict(number=mark), identity=dict(name=mark), sshKey=dict(privateKey=mark)),
         dict(base, id="two", type=2, secureNote={"type":0}, name="Demo build"),
     ]
+    if person:
+        login = dict(rows[-2], id="mine", folderId="fixture-folder", organizationId=None,
+                     collectionIds=[])
+        rows += [login, dict(login, id="trash", deletedDate="gone"),
+                 dict(rows[-2], id="org"), dict(rows[-1], id="note", organizationId="",
+                                                collectionIds=None)]
+        if (root / "submitted").exists():
+            rows.remove(login)
+        print(json.dumps(rows))
+        sys.exit()
+    if (root / "submitted").exists() and fault == "moved":
+        rows.append(dict(rows[-2], id="mine", collectionIds=["blue"]))
     if store.exists():
         rows = json.loads(store.read_text())
     for item in rows:

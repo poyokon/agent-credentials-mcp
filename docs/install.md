@@ -18,7 +18,7 @@ uv --no-config --no-cache --offline sync --locked --no-editable --no-python-down
 }
 ```
 
-策略是仅针对该主体的授权数组。按需列出动作，空数组拒绝全部访问。下例只允许查看指定集合的同步状态和搜索公开标签。
+组织策略是仅针对该主体的授权数组。按需列出动作，空数组拒绝全部组织访问。下例只允许查看指定集合的同步状态和搜索公开标签。
 
 ```json
 [
@@ -35,6 +35,28 @@ uv --no-config --no-cache --offline sync --locked --no-editable --no-python-down
 - 使用无符号链接、无 `..` 的绝对路径。管理员须控制整个父目录链。配置、策略、可执行文件和可选钥匙链文件须为普通文件，禁止组或其他人写入。建议配置和策略设为 0600。指定 `runtime_root` 时须为已有的 0700 目录。
 - 省略 `backend` 时使用 `mock`，拒绝 CLI 专属字段。使用 [bitwarden-cli 配置示例](config.example.json)时必须指定 HTTPS 的 `server_url`、`account`、`keychain_service`、`keychain_account` 及可执行的 `bw_bin`、`security_bin`。禁止 URL 用户信息、查询和片段。省略 `keychain_path` 时由系统选择钥匙链搜索范围。禁止将密码或会话写入配置。
 - `timeout` 和 `cleanup_timeout` 均为正数秒，默认分别为 30 和 3，上限分别为 120 和 10。后者仅用于 CLI 登出。接入前核对[安全边界](security.md)。
+
+## 用户授权与个人库
+
+[配置示例](config.example.json)包含两个可选的顶层配置块。仅使用默认账号时可省略 `personal_vault`。只要出现任一新块，配置文件就必须由运行用户持有，权限恰为 0600，且无其他硬链接。路径和二进制文件沿用上文校验。未知键、不匹配的模式或无效配置均会使启动器静音退出，退出码为 2。
+
+浏览器列页、填密、个人列表和迁移始终要求布尔值 `confirmed=true`。`user_approval` 可选以下一种形式。
+
+- `{"mode":"macos_dialog","osascript_bin":"/usr/bin/osascript","timeout":30}`。默认使用示例路径。只有点击 Allow 才放行。
+- `{"mode":"command","command":"/example/bin/approve","timeout":30}`。程序无参数启动，从标准输入读取一个 JSON 对象，以 EOF 结束。摘要含 `action` 和适用的目标 ID、CDP 地址端口及操作标记。程序应向用户展示摘要，只有用户同意才以 0 退出。标准输出和错误输出不回传。
+- `{"mode":"explicit_confirm"}` 适用于可信的无桌面调用方，与省略该块相同。调用方负责核实用户授权。两种外部确认的超时独立设置，默认 30 秒，大于 0 且至多 120 秒。
+
+`personal_vault` 使用独立邮箱 `account`，可选 HTTPS `server_url` 默认继承顶层地址。共享顶层 CLI 路径、钥匙链文件选择和超时设置。可在个人块中配置同格式的 `user_approval`。若与全局确认器不同，两者都必须通过。`approval_mode` 可单独选择 `explicit_confirm` 或系统默认的 `macos_dialog`，选择 `command` 需有相应的确认器。同时指定个人确认器时模式必须一致。
+
+- `auth_mode` 为 `password` 时直接用主密码登录。开启 2FA 的个人账号可用 `apikey_and_password`，须按示例分别配置 `client_id_keychain_service`、`client_id_keychain_account`、`client_secret_keychain_service` 和 `client_secret_keychain_account`。仅填写选择器。
+- `password_source` 为 `keychain` 时配置独立的 `keychain_service`、`keychain_account`。所有服务与账号组合须彼此不同。为 `prompt` 时默认用隐藏输入弹窗，可指定 `osascript_bin` 或改用 `prompt_command` 绝对路径。后者无参数启动，仅在成功时向标准输出写一行非空主密码，禁止记录输入。提示和登录共用顶层会话超时。
+- `allowed_actions` 只接受 `personal_list`、`personal_move_to_org` 的非空无重复子集。不要把这些动作写入组织策略。未配置个人块时两个工具均隐藏。
+
+`credentials_personal_list({"confirmed":true})` 可加 `query`（最长 128 字符，匹配公开标题或文件夹）、`record_type`（login、secureNote、card、identity、sshKey）、`offset`（默认 0）和 `limit`（1–20，默认 20）。返回 `items`、`total` 和 `next_offset`。
+
+`credentials_personal_move_to_org` 需要 `confirmed=true`、`item_id`、`organization_id` 和 `collection_id`。两个账号的服务器地址须一致。目标在默认主体策略中须有集合级 `list_collections`、`record_search`、`search` 或 `record_create` 授权之一。条目白名单不能代替集合授权。服务端仍可拒绝迁移。
+
+配置变更后关闭旧进程并重连。回退旧版前删除新增配置块并停用依赖确认闸门的调用。回退程序不会撤销已完成的迁移。
 
 ## 短时只读会话
 

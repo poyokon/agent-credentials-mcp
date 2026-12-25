@@ -19,7 +19,9 @@ agent-credentials-mcp --config /example/admin/config.json
 
 [可重复的只读任务](docs/read-jobs.md)通过 `credentials_run_job` 运行管理员指定的单文件程序，支持密码或同一登录的账号与密码，返回经过字段校验的统计和业务行。独立授权，默认关闭。
 
-[本机 CDP 浏览器受控填密](docs/browser-login.md)通过 `credentials_browser_fill` 与 `credentials_browser_pages` 直接读取已授权登录条目并填入本机 `127.0.0.1:<port>`（默认 9222）CDP 浏览器，校验实时页面 Origin 命中条目 `uris`，密码不进入 LLM 上下文且无需修改 `config.json`、每站脚本或逐次 `ticket`。集合具备 `use_password` 权限即自动启用。
+[本机 CDP 浏览器受控填密](docs/browser-login.md)沿用 `use_password` 权限。`credentials_browser_pages` 与 `credentials_browser_fill` 每次都需用户明确授权并传布尔值 `confirmed=true`。可用 `user_approval` 加强确认。填密前校验页面实时来源，密码不进入模型上下文。
+
+[可选个人库](docs/install.md#用户授权与个人库)由 `personal_vault` 单独启用。`credentials_personal_list` 只列出公开元数据，`credentials_personal_move_to_org` 将一条活动记录移入已授权的单个组织集合。两者都要求逐次确认。个人账号独立登录、同步和登出。只有默认账号回读成功才返回 `agent_verified=true`。
 
 [需确认的业务操作](docs/action-jobs.md)由单独授权的 `credentials_run_action` 执行。仅允许预先登记的条目、程序和操作，默认关闭。业务写入需要先取得用户对本次操作的明确确认。
 
@@ -39,7 +41,7 @@ agent-credentials-mcp --config /example/admin/config.json
 
 下表为兼容的原 10 个工具。旧接口若需传入明文，仅限获准的可信非模型客户端。Agent 使用新增引用接口和服务端生成。
 
-除目录和非空关键词搜索外，所有调用都需要精确的 `organization_id` 和 `collection_id`。传集合 ID 时必须同时传组织 ID。所有 ID 只接受 1–64 个小写英文字母、数字、下划线或连字符。
+下表中除目录和非空关键词搜索外，其他调用都需要精确的 `organization_id` 和 `collection_id`。传集合 ID 时必须同时传组织 ID。所有 ID 只接受 1–64 个小写英文字母、数字、下划线或连字符。
 
 | 工具 | 其他输入 | 成功内容 |
 | --- | --- | --- |
