@@ -7,16 +7,17 @@ import sys
 from pathlib import Path
 
 from .backend import MockBackend
-from . import delivery, discovery, jobs, sources
+from . import delivery, discovery, jobs, sessions, sources
 from .bitwarden import Bitwarden
 from .projection import validate_server
 from .server import serve, unique
 from .service import DESCRIPTIONS, ID, ITEM_ACTIONS, Service
 
-COMMON = {"consumers_path", "jobs_path", "inputs_path", "login_sources", "subject", "policy_path",
-          "backend", "runtime_root", "timeout", "cleanup_timeout", "collection_guides"}
+COMMON = {"consumers_path", "jobs_path", "action_jobs_path", "inputs_path",
+          "login_sources", "subject", "policy_path", "backend", "runtime_root", "timeout",
+          "cleanup_timeout", "collection_guides"}
 SELECTORS = {"account", "keychain_account", "keychain_service"}
-CLI = SELECTORS | {"server_url", "keychain_path", "bw_bin", "security_bin"}
+CLI = SELECTORS | {"server_url", "keychain_path", "bw_bin", "security_bin", "session_policy"}
 
 
 def checked(path, kind):
@@ -97,6 +98,8 @@ def policy(path, subject):
                 raise ValueError
             grant = (subject, org, collection, action)
             if "item_ids" not in row:
+                if action == "run_action":
+                    raise ValueError
                 grants.add(grant)
                 continue
             ids = row["item_ids"]
@@ -155,6 +158,16 @@ def load(path):
     if backend == "mock" and config.keys() <= COMMON:
         adapter = MockBackend(root=root, timeout=timeout)
     elif backend == "bitwarden-cli" and config.keys() <= COMMON | CLI:
+        session_policy = None
+        if "session_policy" in config:
+            options = config["session_policy"]
+            if not isinstance(options, dict) or options.keys() - {
+                    "directory", "idle_seconds", "login_interval", "burst"}:
+                raise ValueError
+            directory = checked(options["directory"], "directory")
+            if not root or os.stat(directory).st_uid != os.geteuid() or os.path.samefile(directory, root):
+                raise ValueError
+            session_policy = sessions.Policy(**options)
         adapter = Bitwarden(
             **{key: selector(config[key]) for key in SELECTORS},
             server_url=validate_server(config["server_url"]),
@@ -162,7 +175,7 @@ def load(path):
             security_bin=checked(config["security_bin"], "binary"),
             keychain_path=checked(config["keychain_path"], "file")
             if "keychain_path" in config else None,
-            root=root, timeout=timeout, cleanup_timeout=cleanup)
+            root=root, timeout=timeout, cleanup_timeout=cleanup, session_policy=session_policy)
     else:
         raise ValueError
     inputs = checked(config["inputs_path"], "inputs") if "inputs_path" in config else {}
@@ -173,7 +186,11 @@ def load(path):
     tasks = jobs.Catalog(checked(config["jobs_path"], "inputs"), subject, root,
                          checked, identifier, seconds) if "jobs_path" in config else None
     guides = discovery.parse_guides(config.get("collection_guides", []), identifier)
-    return Service(subject, grants, adapter, inputs, uses, catalog, tasks, guides)
+    actions = None
+    if "action_jobs_path" in config:
+        actions = jobs.ActionCatalog(checked(config["action_jobs_path"], "inputs"), subject,
+                                     root, checked, identifier, seconds)
+    return Service(subject, grants, adapter, inputs, uses, catalog, tasks, guides, actions)
 
 
 def main():

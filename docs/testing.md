@@ -11,6 +11,7 @@ python3 -B -m unittest discover -s tests -v
 - `test_stdio.py` 检查安装后的唯一命令、握手、只读策略下的六个工具、越权拒绝、错误脱敏和管道关闭。
 - `test_maintenance.py` 检查旧策略拒写、工具声明、字段限制、密码生成、mock 增改轮换和软删除、版本冲突与重复检测。
 - `test_access.py` 检查动作授权、可见性、过滤后分页、并发隔离和失败后禁止复用快照。
+- `test_sessions.py` 验证短时登录复用、逐次同步、身份变化、并发串行化、超时和退出清理。两个进程竞争同一登录额度，另测限流错误脱敏、精确补充时间、写前双额度预留和回读限流后禁止重试。
 - `test_discovery.py` 检查同名集合、组织过滤、用途说明失效、条目白名单、跨集合搜索及分页。`test_controlled.py` 另核对无参数工具调用、目录不列出条目、一次搜索只同步一次，以及 CLI 权限标记缺失时返回 unknown。
 - `test_controlled.py` 检查命令和模块的静音拒启、路径权限及启动时冻结。测试将 `fake_cli.py` 复制为临时的 `security` 与 `bw`，验证子进程参数和环境、同步前后身份核验、URI 脱敏、故障、并发、重复取消、信号及 EOF 后的回收。
 
@@ -28,6 +29,7 @@ python3 -B -m unittest discover -s tests -v
 - `test_sources.py` 验证导入授权、来源路径和字段限制、预览过期与重放、同一进程的并发查重、同主机不同端口、数据变化及回读异常。通过非编辑安装的 stdio 入口和假 CLI 验证两次强制同步，重新启动后再次查重。只用合成来源，可执行 `python3 -B -m unittest tests.test_sources -v`。
 
 - `test_records.py` 使用进程内 mock 和真实系统 ssh-keygen。逐类核对生命周期、未改字段、密码生成、Ed25519 导入轮换、附属操作、条目白名单和版本竞争。无真实账号。
+- `test_browser_cdp.py` 使用本地 loopback Fake CDP（HTTP + RFC 6455 WebSocket）验证 `credentials_browser_fill` 与 `credentials_browser_pages` 的零配置启用（仅需 `use_password`）、可选 `port`（默认 9222、拒绝特权端口）、自动定位唯一标签与多标签 `Conflict`、实时 Origin 与默认端口归一化核验、非密码框拒绝、写后断连 `Uncertain` 与零明文响应。
 - `test_delivery.py` 使用非编辑安装后的 stdio 和假 CLI。合成银行卡写入后故意丢字段，断言 Uncertain 和单次提交。对四类使用分别启动真实本地消费进程，校验 stdin、环境、参数和响应。额外覆盖非法目标、输出回显、重启重放和 TOTP 测试向量。只记录成功类型。
 - 无网络容器中的 `python3 -B -m unittest tests.test_records` 属于 mock 验证。它不连接 Vaultwarden。
 

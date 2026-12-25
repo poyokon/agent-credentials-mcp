@@ -18,7 +18,7 @@ PRIVATE = {
     "sshKey": {"privateKey", "publicKey", "keyFingerprint"},
 }
 IMPORTS = {"login_sources", "login_preview", "login_import"}
-READS = delivery.ACTIONS | {"run_job", "record_search", "record_detail", "ssh_public", "login_preview", "login_sources"}
+READS = delivery.ACTIONS | {"run_job", "run_action", "browser_fill", "browser_pages", "record_search", "record_detail", "ssh_public", "login_preview", "login_sources"}
 WRITES = {"field_set", "attachment_add", "favorite_set", "folder_set", "collection_move",
           "ssh_import", "ssh_rotate", "record_create", "record_update", "record_copy", "record_trash",
           "record_restore", "login_import"}
@@ -146,7 +146,7 @@ class Operation:
                   and c.get("organizationId") == self.args["organization_id"])
         if self.action in WRITES | IMPORTS:
             projection.check_write_flags(scope)
-        if self.action in delivery.ACTIONS | {"run_job", "ssh_public"} and scope.get("hidePasswords", False) is not False:
+        if self.action in delivery.ACTIONS | {"run_job", "run_action", "browser_fill", "ssh_public"} and scope.get("hidePasswords", False) is not False:
             raise PermissionError
 
     def trash(self):
@@ -192,7 +192,27 @@ class Operation:
                     original.get("viewPassword") is False or original.get("reprompt")
                     or original.get("archivedDate")):
                 raise PermissionError
-            if action == "run_job":
+            if action == "browser_fill":
+                from . import browser_cdp
+                if original.get("viewPassword", True) is not True:
+                    raise PermissionError
+                if kind(original) != "login":
+                    raise PermissionError
+                login = original["login"]
+                origins = browser_cdp.item_origins(login.get("uris"))
+                if not origins:
+                    raise PermissionError
+                data = {"origins": origins}
+                if login.get("password"):
+                    data["password"] = delivery.extract("use_password", original, "login", {})
+                username = login.get("username")
+                if (isinstance(username, str) and username.strip()
+                        and username.isprintable() and len(username.encode()) <= 512):
+                    data["username"] = username
+                if self.values and self.values.get("want_totp"):
+                    data["totp"] = delivery.extract("use_totp", original, "login", {})
+                return data
+            if action in {"run_job", "run_action"}:
                 if original.get("viewPassword", True) is not True:
                     raise PermissionError
                 password = delivery.extract("use_password", original, kind(original), {})

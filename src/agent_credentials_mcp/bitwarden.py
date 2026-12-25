@@ -1,4 +1,4 @@
-"""One isolated CLI session per snapshot. No caller environment or shell."""
+"""Isolated CLI profiles. Only metadata reads may share a short-lived login."""
 import asyncio
 import base64
 import json
@@ -7,10 +7,11 @@ import re
 import signal
 import sys
 from dataclasses import dataclass
+from functools import cached_property
 from tempfile import TemporaryDirectory
 from typing import Optional
 
-from . import discovery, maintenance, projection, records
+from . import discovery, maintenance, projection, records, sessions
 from .server import unique
 from .service import Failure, ID, WriteRejected
 
@@ -52,11 +53,38 @@ async def terminate(process):
     await process.communicate()
 
 
+async def _diagnostic(stream):
+    # Drain concurrently, retain only a bounded tail, never log the CLI message.
+    tail = b""
+    while chunk := await stream.read(4096):
+        tail = (tail + chunk)[-4096:]
+    return tail
+
+
+def _read_failure(stage, diagnostic):
+    for line in reversed(diagnostic.lower().splitlines()):
+        line = line.strip().rstrip(b".")
+        if stage == "sync":
+            line = line.removeprefix(b"syncing failed: ")
+        if line in {b"rate limit exceeded. try again later", b"too many login requests",
+                    b"too many requests", b"429 too many requests", b"http 429"}:
+            raise sessions.RateLimited
+        if stage == "login" and line in {b"username or password is incorrect. try again",
+                                          b"invalid username or password",
+                                          b"incorrect email or password"}:
+            raise sessions.LoginRejected
+        if re.search(rb"\b(econnrefused|econnreset|enotfound|etimedout|eai_again|"
+                     rb"ehostunreach|enetunreach|unable_to_verify_leaf_signature)\b", line):
+            raise sessions.ConnectionFailed
+
+
 async def run(env, *argv, capture=True, payload=None, on_spawn=None, silent=False,
-              output_limit=MAX_OUTPUT):
+              output_limit=MAX_OUTPUT, diagnose=None):
     # BW_RESPONSE wraps JSON on stdout. Never parse stderr, status, or logout as
     # proof of a rejected write. Even commands without a receipt can be refused.
     writing = on_spawn is not None
+    if diagnose and (writing or silent or diagnose not in ("login", "sync")):
+        raise ValueError
     if writing:
         env = dict(env, BW_RESPONSE="true")
         capture = True
@@ -66,7 +94,8 @@ async def run(env, *argv, capture=True, payload=None, on_spawn=None, silent=Fals
             *argv, shell=False, start_new_session=True, env=env, cwd=env["HOME"],
             stdin=asyncio.subprocess.PIPE if payload is not None else DEVNULL,
             stdout=asyncio.subprocess.PIPE if capture else DEVNULL,
-            stderr=asyncio.subprocess.STDOUT if silent else DEVNULL)
+            stderr=(asyncio.subprocess.PIPE if diagnose else
+                    asyncio.subprocess.STDOUT if silent else DEVNULL))
         if on_spawn:
             on_spawn()
         return process
@@ -83,6 +112,7 @@ async def run(env, *argv, capture=True, payload=None, on_spawn=None, silent=Fals
         env.pop("BW_RO_PASSWORD", None)
 
     output = bytearray()
+    diagnostic = asyncio.create_task(_diagnostic(process.stderr)) if diagnose else None
     try:
         if payload is not None:
             # The transport drains queued bytes before EOF while stdout is read.
@@ -98,12 +128,19 @@ async def run(env, *argv, capture=True, payload=None, on_spawn=None, silent=Fals
         if silent:
             await process.stdin.wait_closed()
         code = await process.wait()
+        if diagnostic:
+            message = await diagnostic
     except BaseException:
+        if diagnostic:
+            diagnostic.cancel()
+            await asyncio.gather(diagnostic, return_exceptions=True)
         await terminate(process)
         raise
     if writing:
         return write_response(code, output)
     if code:
+        if diagnose and code == 1:
+            _read_failure(diagnose, message)
         raise RuntimeError
     return output
 
@@ -144,6 +181,15 @@ class Bitwarden:
     root: Optional[str]
     timeout: float
     cleanup_timeout: float
+    session_policy: Optional[sessions.Policy] = None
+
+    @cached_property
+    def reader(self):
+        return sessions.ReadSession(self)
+
+    async def close(self):
+        if "reader" in self.__dict__:
+            await finish(self.reader.close(), False)
 
     async def _password(self, env):
         args = [self.security_bin, "find-generic-password", "-s", self.keychain_service,
@@ -155,26 +201,39 @@ class Bitwarden:
     async def _json(self, env, *args):
         return json.loads(await run(env, self.bw_bin, *args), object_pairs_hook=unique)
 
-    async def _verify(self, env, synced=False):
+    async def _verify(self, env, synced=False, reused=False):
         state = await self._json(env, "status")
         if state["userEmail"] != self.account or state["serverUrl"] != self.server_url:
+            raise PermissionError
+        if reused and state["status"] != "unlocked":
             raise PermissionError
         if synced and (state["status"] != "unlocked" or not isinstance(state["lastSync"], str)
                        or not state["lastSync"].strip()):
             raise PermissionError
 
-    async def _refresh(self, env, operation):
+    async def _login(self, env):
         await run(env, self.bw_bin, "config", "server", self.server_url, capture=False)
         login = dict(env, BW_RO_PASSWORD=await self._password(env))
         try:
             env["BW_SESSION"] = single_line(await run(
                 login, self.bw_bin, "login", self.account, "--passwordenv", "BW_RO_PASSWORD",
-                "--raw"))
+                "--raw", diagnose="login"))
         finally:
             login.clear()
-        await self._verify(env)
-        flags = ("--force",) if operation else ()
-        await run(env, self.bw_bin, "sync", *flags, capture=False)
+
+    async def _refresh(self, env, operation):
+        reused = "BW_SESSION" in env
+        try:
+            if not reused:
+                await self._login(env)
+            await self._verify(env, reused=reused)
+            flags = ("--force",) if operation or self.session_policy else ()
+            await run(env, self.bw_bin, "sync", *flags, capture=False, diagnose="sync")
+        except sessions.RateLimited:
+            if self.session_policy:
+                await self.session_policy.reserve(0)
+                raise sessions.RateLimited(self.session_policy.login_interval) from None
+            raise
         await self._verify(env, synced=True)
         collections = await self._json(env, "list", "collections")
         if isinstance(operation, discovery.Request):
@@ -193,6 +252,9 @@ class Bitwarden:
         if not worker.done():
             worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+        await self.logout(env)
+
+    async def logout(self, env):
         try:
             await asyncio.wait_for(run(env, self.bw_bin, "logout", capture=False),
                                    self.cleanup_timeout)
@@ -200,20 +262,28 @@ class Bitwarden:
             env.clear()
 
     async def snapshot(self):
+        if self.session_policy:
+            return await self.reader.read(None)
         return await self._session(None)
 
     async def discover(self, request):
+        if self.session_policy:
+            return await self.reader.read(request)
         return await self._session(request)
 
     async def write(self, action, args):
         return await self.perform(Mutation(action, args))
 
     async def perform(self, operation):
+        if self.session_policy and operation.action in ("record_search", "record_detail"):
+            return await self.reader.read(operation)
         if operation.action in records.READS:
             return await self._session(operation)
+        if self.session_policy:
+            await self.session_policy.reserve(2)
         try:
-            await self._session(operation)
-            return await self._session(operation)
+            await self._session(operation, reserved=True)
+            return await self._session(operation, reserved=True)
         except WriteRejected:
             raise
         except (Exception, asyncio.CancelledError):
@@ -221,28 +291,41 @@ class Bitwarden:
                 raise maintenance.Uncertain from None
             raise
 
-    async def _session(self, operation):
+    def profile(self):
         # Do not let caller TMPDIR select a persistent or shared CLI profile.
         root = self.root or ("/private/tmp" if sys.platform == "darwin" else "/tmp")
-        with TemporaryDirectory(prefix="credential-session-", dir=root) as home:
-            os.chmod(home, 0o700)
-            env = dict.fromkeys(("HOME", "TMPDIR", "BITWARDENCLI_APPDATA_DIR"), home)
-            env["PATH"] = "/usr/bin:/bin"
-            worker = asyncio.create_task(self._refresh(env, operation))
-            cancelled = False
-            refusal = None
-            try:
-                done, _ = await asyncio.wait({worker}, timeout=self.timeout)
-                if not done:
-                    raise asyncio.TimeoutError
-                return worker.result()
-            except WriteRejected as exc:
-                refusal = exc
-                raise
-            except asyncio.CancelledError:
-                cancelled = True
-                raise
-            finally:
+        home = TemporaryDirectory(prefix="credential-session-", dir=root)
+        os.chmod(home.name, 0o700)
+        env = dict.fromkeys(("HOME", "TMPDIR", "BITWARDENCLI_APPDATA_DIR"), home.name)
+        env["PATH"] = "/usr/bin:/bin"
+        return home, env
+
+    async def _session(self, operation, reserved=False):
+        if self.session_policy and not reserved:
+            await self.session_policy.reserve(1)
+        home, env = self.profile()
+        with home:
+            return await self.execute(env, operation)
+
+    async def execute(self, env, operation, retain=False):
+        worker = asyncio.create_task(self._refresh(env, operation))
+        cancelled = keep = False
+        refusal = None
+        try:
+            done, _ = await asyncio.wait({worker}, timeout=self.timeout)
+            if not done:
+                raise sessions.SessionTimeout
+            result = worker.result()
+            keep = retain
+            return result
+        except WriteRejected as exc:
+            refusal = exc
+            raise
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            if not keep:
                 try:
                     await finish(self._cleanup(worker, env), cancelled)
                 except Exception:
