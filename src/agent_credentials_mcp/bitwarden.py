@@ -11,7 +11,7 @@ from functools import cached_property
 from tempfile import TemporaryDirectory
 from typing import Optional
 
-from . import discovery, maintenance, projection, records, sessions
+from . import discovery, maintenance, personal, projection, records, sessions
 from .server import unique
 from .service import Failure, ID, WriteRejected
 
@@ -109,7 +109,8 @@ async def run(env, *argv, capture=True, payload=None, on_spawn=None, silent=Fals
         await terminate(await spawn)
         raise
     finally:
-        env.pop("BW_RO_PASSWORD", None)
+        for key in ("BW_RO_PASSWORD", "BW_CLIENTID", "BW_CLIENTSECRET"):
+            env.pop(key, None)
 
     output = bytearray()
     diagnostic = asyncio.create_task(_diagnostic(process.stderr)) if diagnose else None
@@ -192,8 +193,10 @@ class Bitwarden:
             await finish(self.reader.close(), False)
 
     async def _password(self, env):
-        args = [self.security_bin, "find-generic-password", "-s", self.keychain_service,
-                "-a", self.keychain_account, "-w"]
+        return await self._keychain(env, self.keychain_service, self.keychain_account)
+
+    async def _keychain(self, env, service, account):
+        args = [self.security_bin, "find-generic-password", "-s", service, "-a", account, "-w"]
         if self.keychain_path:
             args.append(self.keychain_path)
         return single_line(await run(env, *args))
@@ -221,13 +224,13 @@ class Bitwarden:
         finally:
             login.clear()
 
-    async def _refresh(self, env, operation):
+    async def _sync(self, env, force):
         reused = "BW_SESSION" in env
         try:
             if not reused:
                 await self._login(env)
             await self._verify(env, reused=reused)
-            flags = ("--force",) if operation or self.session_policy else ()
+            flags = ("--force",) if force or self.session_policy else ()
             await run(env, self.bw_bin, "sync", *flags, capture=False, diagnose="sync")
         except sessions.RateLimited:
             if self.session_policy:
@@ -235,6 +238,9 @@ class Bitwarden:
                 raise sessions.RateLimited(self.session_policy.login_interval) from None
             raise
         await self._verify(env, synced=True)
+
+    async def _refresh(self, env, operation):
+        await self._sync(env, operation is not None)
         collections = await self._json(env, "list", "collections")
         if isinstance(operation, discovery.Request):
             organizations = await self._json(env, "list", "organizations")
@@ -291,6 +297,16 @@ class Bitwarden:
                 raise maintenance.Uncertain from None
             raise
 
+    async def personal(self, vault, action, args, move):
+        # No session_policy or cached reader crosses the account boundary.
+        cli = PersonalCLI(vault.server_url, vault.account, *(vault.password_selector or ("", "")),
+                          self.keychain_path, self.bw_bin, self.security_bin, self.root,
+                          self.timeout, self.cleanup_timeout, vault=vault)
+        return await cli._session((action, args, move))
+
+    async def verify_move(self, move):
+        return await self._session(move)
+
     def profile(self):
         # Do not let caller TMPDIR select a persistent or shared CLI profile.
         root = self.root or ("/private/tmp" if sys.platform == "darwin" else "/tmp")
@@ -334,6 +350,57 @@ class Bitwarden:
                         refusal.cleanup_failed = True
                         raise refusal from None
                     raise
+
+
+@dataclass(frozen=True, repr=False)
+class PersonalCLI(Bitwarden):
+    vault: Optional[personal.Config] = None
+
+    async def _password(self, env):
+        if self.vault.password_selector:
+            return await super()._password(env)
+        if self.vault.prompt_command:
+            command = [self.vault.prompt_command]
+        else:
+            command = [self.vault.osascript_bin, "-e",
+                       'text returned of (display dialog "Personal vault master password" '
+                       'default answer "" with hidden answer with title "Credentials MCP")']
+        return single_line(await run(env, *command, output_limit=16384))
+
+    async def _login(self, env):
+        if not self.vault.client_id_selector:
+            return await super()._login(env)
+        await run(env, self.bw_bin, "config", "server", self.server_url, capture=False)
+        login = dict(env)
+        try:
+            login["BW_CLIENTID"] = await self._keychain(env, *self.vault.client_id_selector)
+            login["BW_CLIENTSECRET"] = await self._keychain(env, *self.vault.client_secret_selector)
+            await run(login, self.bw_bin, "login", "--apikey", capture=False, diagnose="login")
+        finally:
+            login.clear()
+        # Check the identity bound to the API key before requesting a master password.
+        await self._verify(env)
+        unlock = dict(env, BW_RO_PASSWORD=await self._password(env))
+        try:
+            env["BW_SESSION"] = single_line(await run(
+                unlock, self.bw_bin, "unlock", "--passwordenv", "BW_RO_PASSWORD", "--raw",
+                diagnose="login"))
+        finally:
+            unlock.clear()
+
+    async def _refresh(self, env, operation):
+        action, args, move = operation
+        await self._sync(env, True)
+        rows = await self._json(env, "list", "items")
+        if action == "personal_list":
+            folders = await self._json(env, "list", "folders")
+            return personal.listing(rows, folders, args)
+        if action != "personal_move_to_org" or not move:
+            raise PermissionError
+        move.prepare(rows)
+        encoded = base64.b64encode(json.dumps([args["collection_id"]]).encode()).decode()
+        await run(env, self.bw_bin, "share", args["item_id"], args["organization_id"],
+                  encoded, on_spawn=move.mark_submitted)
 
 
 class Mutation:

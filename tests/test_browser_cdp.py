@@ -3,6 +3,7 @@ import hashlib
 import json
 import socket
 import struct
+import sys
 import threading
 import unittest
 
@@ -35,6 +36,7 @@ class FakeCDPServer:
         self.inserted = []
         self.keys = []
         self.clicked = False
+        self.connections = 0
         self.ws_calls = 0
         self.thread = threading.Thread(target=self._serve, daemon=True)
         self.thread.start()
@@ -70,6 +72,7 @@ class FakeCDPServer:
                 continue
             except OSError:
                 break
+            self.connections += 1
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
     def _recv_until(self, conn, marker):
@@ -199,6 +202,69 @@ class BrowserCdpWire(harness.CliHarness):
         super().setUp()
         self.cdp = FakeCDPServer()
         self.addCleanup(self.cdp.close)
+
+    def call(self, tool, **fields):
+        fields.setdefault("confirmed", True)
+        return super().call(tool, **fields)
+
+    def test_dialog_requires_allow_response(self):
+        self.configure()
+        binary = self.root / "dialog"
+        binary.write_text(f"#!{sys.executable} -I\n" + """
+import sys
+from pathlib import Path
+assert sys.argv[1] == "-e" and "display dialog" in sys.argv[2]
+print(Path(__file__).with_name("answer").read_text())
+""")
+        binary.chmod(0o700)
+        self.config["user_approval"] = dict(mode="macos_dialog", osascript_bin=str(binary))
+        self.path.chmod(0o600)
+        self.start()
+        for answer in ("Cancel", "gave up", "Allow"):
+            (self.root / "answer").write_text(answer)
+            reply = self.call("credentials_browser_pages", port=self.cdp.port)
+            self.assertEqual(reply["isError"], answer != "Allow")
+        self.assertEqual(self.cdp.connections, 1)
+
+    def test_approval_before_vault_and_cdp(self):
+        self.configure()
+        binary = self.root / "approve"
+        binary.write_text(f"#!{sys.executable} -I\n" + """
+import sys, time
+from pathlib import Path
+root = Path(__file__).parent
+root.joinpath("summary").write_bytes(sys.stdin.buffer.read())
+if root.joinpath("slow").exists():
+    time.sleep(5)
+sys.exit(0 if root.joinpath("allow").exists() else 1)
+""")
+        binary.chmod(0o700)
+        self.config["user_approval"] = dict(mode="command", command=str(binary), timeout=0.4)
+        self.path.chmod(0o600)
+        self.start()
+        summary = self.root / "summary"
+        self.cdp.set_pages(("tab", "https://host.invalid/", "page", None))
+        for name in ("credentials_browser_pages", "credentials_browser_fill"):
+            args = {} if name.endswith("pages") else dict(item_id="one", password_selector="#private")
+            for extra in ({}, {"confirmed": False}, {"confirmed": 1}, {"confirmed": "true"}):
+                self.assertEqual(super().call(name, **args, **extra), self.denied())
+            self.assertFalse(summary.exists())
+            for slow in (False, True):
+                if slow:
+                    (self.root / "slow").touch()
+                self.assertEqual(self.call(name, port=self.cdp.port, **args), self.denied())
+                self.assertNotIn("private", summary.read_text())
+                self.assertEqual(json.loads(summary.read_text())["port"], self.cdp.port)
+                summary.unlink()
+            (self.root / "slow").unlink()
+        self.assertFalse(self.stages())
+        self.assertEqual(self.cdp.connections, 0)
+        (self.root / "allow").touch()
+        for tool in self.rpc("tools/list")["result"]["tools"]:
+            if tool["name"].startswith("credentials_browser_"):
+                self.assertIn("confirmed", tool["inputSchema"]["required"])
+        self.assertFalse(self.call("credentials_browser_pages", port=self.cdp.port)["isError"])
+        self.assertFalse(self.call("credentials_browser_fill", port=self.cdp.port, item_id="one")["isError"])
 
     def configure(self, actions=("use_password",), *, item_ids=None):
         row = dict(self.row, actions=list(actions))

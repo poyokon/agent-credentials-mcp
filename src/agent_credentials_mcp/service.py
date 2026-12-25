@@ -8,7 +8,8 @@ from enum import Enum
 from functools import cached_property
 from typing import Optional
 
-from . import browser_cdp, delivery, discovery, maintenance, projection, records, sessions, sources
+from . import browser_cdp, delivery, discovery, maintenance, personal, projection, records, sessions, sources
+from .approval import Approval
 
 PREFIX = "credentials_"
 
@@ -118,14 +119,18 @@ EXTRA = {
 }
 
 
+CONFIRMED = {"type": "boolean", "const": True, "description": "Only after explicit user approval."}
 CDP_PORT = {"type": "integer", "minimum": 1024, "maximum": 65535, "default": 9222}
 SELECTOR = {"type": "string", "minLength": 1, "maxLength": 256, "pattern": r"\S"}
 TARGET_ID = {"type": "string", "minLength": 1, "maxLength": 128, "pattern": r"^[A-Za-z0-9._:-]+$"}
 KIND = {"type": "string", "enum": sorted(records.TYPES)}
 SOURCE = {"source_ref": ID, "entry": ID, "name": FIELDS["name"]}
 EXTRA.update({op: {"item_id": ID, "ticket": ID, "purpose": ID} for op in delivery.ACTIONS},
-    browser_pages={"port": CDP_PORT},
+    personal_list={**EXTRA["search"], "record_type": KIND, "confirmed": CONFIRMED},
+    personal_move_to_org={"item_id": ID, "confirmed": CONFIRMED},
+    browser_pages={"confirmed": CONFIRMED, "port": CDP_PORT},
     browser_fill={
+        "confirmed": CONFIRMED,
         "item_id": ID,
         "port": CDP_PORT,
         "target_id": TARGET_ID,
@@ -154,6 +159,7 @@ EXTRA.update({op: {"item_id": ID, "ticket": ID, "purpose": ID} for op in deliver
     record_trash=VERSIONED, record_restore=VERSIONED,
 )
 REQUIRED = {**{op: ["ticket", "purpose"] for op in delivery.ACTIONS},
+            "browser_pages": ["confirmed"], "browser_fill": ["confirmed"],
             "run_job": ["purpose"],
             "run_action": ["purpose", "operation", "confirmed", "parameters"],
             "login_preview": list(SOURCE), "login_import": [*SOURCE, "preview_id"],
@@ -164,6 +170,12 @@ REQUIRED = {**{op: ["ticket", "purpose"] for op in delivery.ACTIONS},
 
 def schema(action):
     required = list(BASE) + REQUIRED.get(action, [])
+    base = BASE
+    if action == "personal_list":
+        base = {}
+        required = ["confirmed"]
+    elif action == "personal_move_to_org":
+        required.extend(("item_id", "confirmed"))
     if action in ITEM_ACTIONS:
         required.append("item_id")
     constraints = {}
@@ -201,17 +213,18 @@ def schema(action):
         constraints = {"if": {"properties": {"action": {"enum": sorted(ITEM_ACTIONS)}}},
                        "then": {"required": ["item_id"]},
                        "else": {"not": {"required": ["item_id"]}}}
-    return {"type": "object", "properties": {**BASE, **EXTRA.get(action, {})},
+    return {"type": "object", "properties": {**base, **EXTRA.get(action, {})},
             "required": required, "additionalProperties": False, **constraints}
 
 
+SIDE_EFFECTS = WRITES | delivery.ACTIONS | {"run_action", "browser_fill", "personal_move_to_org"}
 TOOLS = {PREFIX + action: {"name": PREFIX + action, "description": description,
                            "inputSchema": schema(action),
-                           "annotations": {"readOnlyHint": action not in WRITES | delivery.ACTIONS | {"run_action", "browser_fill"},
+                           "annotations": {"readOnlyHint": action not in SIDE_EFFECTS,
                                            "openWorldHint": action in delivery.ACTIONS | {"run_job", "run_action", "browser_fill", "browser_pages"},
                                            **({"destructiveHint": action != "create",
-                                               "idempotentHint": False} if action in WRITES | delivery.ACTIONS | {"run_action", "browser_fill"} else {})}}
-         for action, description in DESCRIPTIONS.items()}
+                                               "idempotentHint": False} if action in SIDE_EFFECTS else {})}}
+         for action, description in {**DESCRIPTIONS, **personal.DESCRIPTIONS}.items()}
 
 
 def validate(action, args):
@@ -321,6 +334,8 @@ class Service:
     jobs: Optional[object] = None
     guides: Optional[dict] = None
     action_jobs: Optional[object] = None
+    approval: Approval = Approval()
+    personal_vault: Optional[personal.Config] = None
 
     def __post_init__(self):
         object.__setattr__(self, "grants", frozenset(self.grants))
@@ -360,13 +375,44 @@ class Service:
         for action in records.IMPORTS:
             if not self.catalog or not self.catalog.enabled(self.subject, self.grants, action):
                 allowed.discard(action)
-        return [tool for name, tool in TOOLS.items()
-                if name.removeprefix(PREFIX) not in (WRITES | records.ACTIONS) - allowed]
+        hidden = (WRITES | records.ACTIONS) - allowed
+        enabled = self.personal_vault.allowed_actions if self.personal_vault else frozenset()
+        hidden |= personal.DESCRIPTIONS.keys() - enabled
+        return [tool for name, tool in TOOLS.items() if name.removeprefix(PREFIX) not in hidden]
 
     @cached_property
     def write_lock(self):
         # One service per stdio process. Bind inside the running loop on Python 3.9.
         return asyncio.Lock()
+
+    async def call_personal(self, action, args):
+        vault = self.personal_vault
+        if not vault or action not in vault.allowed_actions:
+            raise PermissionError
+        move = None
+        if action == "personal_move_to_org":
+            move = personal.Move(args)
+            scope = (self.subject, args["organization_id"], args["collection_id"])
+            if not any((*scope, op) in self.grants for op in
+                       ("list_collections", "record_search", "record_create", "search")):
+                raise PermissionError
+            if vault.server_url != getattr(self.backend, "server_url", vault.server_url):
+                raise PermissionError
+        async with self.write_lock:
+            await self.approval.require(action, args)
+            if vault.approval != self.approval:
+                await vault.approval.require(action, args)
+            try:
+                result = await self.backend.personal(vault, action, args, move)
+                if move:
+                    return await self.backend.verify_move(move)
+                return result
+            except WriteRejected:
+                raise
+            except (Exception, asyncio.CancelledError):
+                if move and move.submitted:
+                    raise maintenance.Uncertain from None
+                raise
 
     async def call(self, name, args):
         action = name[len(PREFIX):] if isinstance(name, str) and name in TOOLS else "unknown"
@@ -375,6 +421,10 @@ class Service:
             if not self.subject or action == "unknown":
                 raise PermissionError
             validate(action, args)
+            if action in personal.DESCRIPTIONS:
+                result = await self.call_personal(action, args)
+                outcome = "ok"
+                return result
             if action in discovery.ACTIONS and "collection_id" not in args:
                 request = discovery.Request(self, action, args)
                 result = await self.backend.discover(request)
@@ -391,6 +441,7 @@ class Service:
                 if not has_pw:
                     raise PermissionError
                 cfg = browser_cdp.Config.for_port(args.get("port", 9222))
+                await self.approval.require(action, args)
                 result = await browser_cdp.browser_pages(cfg)
                 outcome = "ok"
                 return result
@@ -410,6 +461,7 @@ class Service:
                             if "totp_selector" in args:
                                 self.authorize(org, collection, "use_totp", item_id)
                             cfg = browser_cdp.Config.for_port(args.get("port", 9222))
+                            await self.approval.require(action, args)
                             op = records.Operation(
                                 action, args, {"want_totp": "totp_selector" in args})
                             data = await self.backend.perform(op)
@@ -449,14 +501,14 @@ class Service:
                     return Failure.CONFLICT
                 except maintenance.StaleRevision:
                     return Failure.STALE
-                except maintenance.Uncertain:
-                    outcome = "uncertain"
-                    return Failure.UNCERTAIN
             else:
                 snapshot = await self.backend.snapshot()
                 result = project(snapshot, org, collection, action, target, args, allowed)
             outcome = "ok"
             return result
+        except maintenance.Uncertain:
+            outcome = "uncertain"
+            return Failure.UNCERTAIN
         except sessions.RateLimited as exc:
             outcome = "rate_limited"
             return RetryAfter(exc.seconds) if exc.seconds else Failure.RATE_LIMITED

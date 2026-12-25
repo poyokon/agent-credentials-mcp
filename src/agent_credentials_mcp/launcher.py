@@ -6,14 +6,15 @@ import stat
 import sys
 from pathlib import Path
 
+from .approval import Approval
 from .backend import MockBackend
-from . import delivery, discovery, jobs, sessions, sources
+from . import delivery, discovery, jobs, personal, sessions, sources
 from .bitwarden import Bitwarden
 from .projection import validate_server
 from .server import serve, unique
 from .service import DESCRIPTIONS, ID, ITEM_ACTIONS, Service
 
-COMMON = {"consumers_path", "jobs_path", "action_jobs_path", "inputs_path",
+COMMON = {"personal_vault", "user_approval", "consumers_path", "jobs_path", "action_jobs_path", "inputs_path",
           "login_sources", "subject", "policy_path", "backend", "runtime_root", "timeout",
           "cleanup_timeout", "collection_guides"}
 SELECTORS = {"account", "keychain_account", "keychain_service"}
@@ -62,11 +63,17 @@ def checked(path, kind):
                     or info.st_mtime_ns != after.st_mtime_ns):
                 raise ValueError
             return json.loads(data, object_pairs_hook=unique)
-        elif kind in ("json", "inputs"):
+        elif kind in ("json", "inputs", "config"):
             if kind == "inputs" and stat.S_IMODE(mode) != 0o600:
                 raise ValueError
             with open(fd, "rb", closefd=False) as stream:
-                return json.load(stream, object_pairs_hook=unique)
+                data = json.load(stream, object_pairs_hook=unique)
+            if (kind == "config" and isinstance(data, dict)
+                    and data.keys() & {"user_approval", "personal_vault"}
+                    and (stat.S_IMODE(mode) != 0o600 or info.st_uid != os.geteuid()
+                         or info.st_nlink != 1)):
+                raise ValueError
+            return data
         elif kind == "binary" and not os.access(path, os.X_OK):
             raise ValueError
         return path
@@ -145,10 +152,79 @@ def consumers(path, subject, root):
     return dict(data, root=root)
 
 
+def approval(options):
+    mode = options["mode"]
+    if mode == "explicit_confirm" and options.keys() == {"mode"}:
+        return Approval()
+    key = {"macos_dialog": "osascript_bin", "command": "command"}[mode]
+    if options.keys() - {"mode", key, "timeout"}:
+        raise ValueError
+    binary = options.get(key, "/usr/bin/osascript" if mode == "macos_dialog" else None)
+    return Approval(mode, checked(binary, "binary"), seconds(options.get("timeout", 30), 120))
+
+
+def personal_config(config, gate):
+    data = config["personal_vault"]
+    keys = {"account", "server_url", "allowed_actions", "approval_mode", "user_approval",
+            "password_source", "auth_mode"}
+    account = selector(data["account"])
+    if (not re.fullmatch(r"[^@\s]+@[^@\s]+", account)
+            or account.casefold() == config.get("account", "").casefold()):
+        raise ValueError
+    server = validate_server(data.get("server_url", config.get("server_url", "https://vault.invalid")))
+    actions = data["allowed_actions"]
+    if (not isinstance(actions, list) or not actions or len(set(actions)) != len(actions)
+            or set(actions) - personal.DESCRIPTIONS.keys()):
+        raise ValueError
+    if "user_approval" in data:
+        local = approval(data["user_approval"])
+    elif "approval_mode" in data and data["approval_mode"] != gate.mode:
+        local = approval({"mode": data["approval_mode"]})
+    else:
+        local = gate
+    if data.get("approval_mode", local.mode) != local.mode:
+        raise ValueError
+
+    used = {(config.get("keychain_service"), config.get("keychain_account"))}
+
+    def keychain(prefix):
+        names = (prefix + "keychain_service", prefix + "keychain_account")
+        keys.update(names)
+        pair = tuple(selector(data[k]) for k in names)
+        if pair in used:
+            raise ValueError
+        used.add(pair)
+        return pair
+
+    password = prompt = dialog = client_id = secret = None
+    if data["password_source"] == "keychain":
+        password = keychain("")
+    elif data["password_source"] == "prompt":
+        if "prompt_command" in data:
+            keys.add("prompt_command")
+            prompt = checked(data["prompt_command"], "binary")
+        else:
+            keys.add("osascript_bin")
+            dialog = checked(data.get("osascript_bin", "/usr/bin/osascript"), "binary")
+    else:
+        raise ValueError
+    if data["auth_mode"] == "apikey_and_password":
+        client_id = keychain("client_id_")
+        secret = keychain("client_secret_")
+    elif data["auth_mode"] != "password":
+        raise ValueError
+    if data.keys() - keys:
+        raise ValueError
+    return personal.Config(account, server, frozenset(actions), local, password, prompt,
+                           dialog, client_id, secret)
+
+
 def load(path):
-    config = checked(path, "json")
+    config = checked(path, "config")
     if not isinstance(config, dict):
         raise ValueError
+    gate = approval(config["user_approval"]) if "user_approval" in config else Approval()
+    vault = personal_config(config, gate) if "personal_vault" in config else None
     subject = identifier(config["subject"])
     grants = policy(config["policy_path"], subject)
     root = checked(config["runtime_root"], "directory") if "runtime_root" in config else None
@@ -190,7 +266,7 @@ def load(path):
     if "action_jobs_path" in config:
         actions = jobs.ActionCatalog(checked(config["action_jobs_path"], "inputs"), subject,
                                      root, checked, identifier, seconds)
-    return Service(subject, grants, adapter, inputs, uses, catalog, tasks, guides, actions)
+    return Service(subject, grants, adapter, inputs, uses, catalog, tasks, guides, actions, gate, vault)
 
 
 def main():
