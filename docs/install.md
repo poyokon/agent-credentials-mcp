@@ -40,7 +40,9 @@ uv --no-config --no-cache --offline sync --locked --no-editable --no-python-down
 
 [配置示例](config.example.json)包含两个可选的顶层配置块。仅使用默认账号时可省略 `personal_vault`。只要出现任一新块，配置文件就必须由运行用户持有，权限恰为 0600，且无其他硬链接。路径和二进制文件沿用上文校验。未知键、不匹配的模式或无效配置均会使启动器静音退出，退出码为 2。
 
-浏览器列页、填密、个人列表和迁移始终要求布尔值 `confirmed=true`。`user_approval` 可选以下一种形式。
+[带密执行](exec.md)需在 policy.json 的 actions 中单独添加 `exec`，建议用 item_ids 限定条目。配置后重连，无需登记脚本或 purpose。回退旧版前先移除 exec 授权并关闭旧连接。
+
+带密执行、浏览器列页、填密、个人列表和迁移始终要求布尔值 `confirmed=true`。`user_approval` 可选以下一种形式。
 
 - `{"mode":"macos_dialog","osascript_bin":"/usr/bin/osascript","timeout":30}`。默认使用示例路径。只有点击 Allow 才放行。
 - `{"mode":"command","command":"/example/bin/approve","timeout":30}`。程序无参数启动，从标准输入读取一个 JSON 对象，以 EOF 结束。摘要含 `action` 和适用的目标 ID、CDP 地址端口及操作标记。程序应向用户展示摘要，只有用户同意才以 0 退出。标准输出和错误输出不回传。
