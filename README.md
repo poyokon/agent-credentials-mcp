@@ -17,6 +17,8 @@ agent-credentials-mcp --config /example/admin/config.json
 
 [从本机导入登录记录](docs/records.md#本机登录导入)支持预授权的目录和单条来源。目录内新增文件可用 `credentials_login_sources` 直接发现。先用 `credentials_login_preview` 查重，再用 `credentials_login_import` 导入并回读，无需逐批复制密码或重载服务。
 
+[通用带密执行](docs/exec.md)通过 `credentials_exec` 将字段注入可信命令的环境、标准输入或一次性文件。独立动作 `exec` 默认关闭，每次需明确批准。授权后可执行任意程序，输出打码有局限。
+
 [可重复的只读任务](docs/read-jobs.md)通过 `credentials_run_job` 运行管理员指定的单文件程序，支持密码或同一登录的账号与密码，返回经过字段校验的统计和业务行。独立授权，默认关闭。
 
 [本机 CDP 浏览器受控填密](docs/browser-login.md)沿用 `use_password` 权限。`credentials_browser_pages` 与 `credentials_browser_fill` 每次都需用户明确授权并传布尔值 `confirmed=true`。可用 `user_approval` 加强确认。填密前校验页面实时来源，密码不进入模型上下文。

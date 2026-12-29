@@ -2,6 +2,7 @@
 import base64
 import json
 import re
+import time
 from copy import deepcopy
 from pathlib import Path
 
@@ -18,7 +19,7 @@ PRIVATE = {
     "sshKey": {"privateKey", "publicKey", "keyFingerprint"},
 }
 IMPORTS = {"login_sources", "login_preview", "login_import"}
-READS = delivery.ACTIONS | {"run_job", "run_action", "browser_fill", "browser_pages", "record_search", "record_detail", "ssh_public", "login_preview", "login_sources"}
+READS = delivery.ACTIONS | {"exec", "run_job", "run_action", "browser_fill", "browser_pages", "record_search", "record_detail", "ssh_public", "login_preview", "login_sources"}
 WRITES = {"field_set", "attachment_add", "favorite_set", "folder_set", "collection_move",
           "ssh_import", "ssh_rotate", "record_create", "record_update", "record_copy", "record_trash",
           "record_restore", "login_import"}
@@ -122,6 +123,35 @@ def verify_fields(expected, actual):
         raise ValueError
 
 
+EXEC_FIELDS = {
+    "login": {"username": "username", "password": "password", "totp": "totp"},
+    "identity": {"username": "username", "email": "email", "phone": "phone"},
+    "card": {"card_number": "number", "card_code": "code", "card_holder": "cardholderName",
+             "card_exp_month": "expMonth", "card_exp_year": "expYear"},
+    "sshKey": {"ssh_private_key": "privateKey", "ssh_public_key": "publicKey"},
+    "secureNote": {},
+}
+
+
+def exec_fields(row, fields):
+    record_type = kind(row)
+    body = row[record_type]
+    data = {}
+    for field in fields:
+        if field == "notes":
+            value = row["notes"]
+        elif field.startswith("field:") and field[6:].strip():
+            value, = (f["value"] for f in row.get("fields") or [] if f["name"] == field[6:])
+        elif field == "uri" and record_type == "login":
+            value = body["uris"][0]["uri"]
+        else:
+            value = body[EXEC_FIELDS[record_type][field]]
+        if not isinstance(value, str) or not value.strip() or "\0" in value:
+            raise ValueError
+        data[field] = delivery.totp(value, time.time()) if field == "totp" else value
+    return data
+
+
 class Operation:
     def __init__(self, action, args, values=None, allowed=None):
         self.action = action
@@ -146,7 +176,7 @@ class Operation:
                   and c.get("organizationId") == self.args["organization_id"])
         if self.action in WRITES | IMPORTS:
             projection.check_write_flags(scope)
-        if self.action in delivery.ACTIONS | {"run_job", "run_action", "browser_fill", "ssh_public"} and scope.get("hidePasswords", False) is not False:
+        if self.action in delivery.ACTIONS | {"exec", "run_job", "run_action", "browser_fill", "ssh_public"} and scope.get("hidePasswords", False) is not False:
             raise PermissionError
 
     def trash(self):
@@ -192,6 +222,10 @@ class Operation:
                     original.get("viewPassword") is False or original.get("reprompt")
                     or original.get("archivedDate")):
                 raise PermissionError
+            if action == "exec":
+                if original.get("viewPassword", True) is not True:
+                    raise PermissionError
+                return exec_fields(original, self.values)
             if action == "browser_fill":
                 from . import browser_cdp
                 if original.get("viewPassword", True) is not True:

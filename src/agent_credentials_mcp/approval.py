@@ -1,5 +1,6 @@
 """Per-call consent. Only validated identifiers and operation flags cross this boundary."""
 import asyncio
+import os
 import json
 from dataclasses import dataclass
 from tempfile import TemporaryDirectory
@@ -29,6 +30,11 @@ class Approval:
         summary = {k: args[k] for k in ("organization_id", "collection_id", "item_id", "target_id")
                    if k in args}
         summary["action"] = action
+        if action == "exec":
+            inject = args["inject"]
+            summary.update(command=os.path.basename(args["command"][0]),
+                           env=sorted(inject.get("env", {})), files=sorted(inject.get("files", {})),
+                           stdin="stdin" in inject)
         if action.startswith("browser_"):
             summary.update(host="127.0.0.1", port=args.get("port", 9222))
         if action == "browser_fill":

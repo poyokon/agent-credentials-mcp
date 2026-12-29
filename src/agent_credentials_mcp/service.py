@@ -8,7 +8,7 @@ from enum import Enum
 from functools import cached_property
 from typing import Optional
 
-from . import browser_cdp, delivery, discovery, maintenance, personal, projection, records, sessions, sources
+from . import browser_cdp, delivery, discovery, exec_runner, maintenance, personal, projection, records, sessions, sources
 from .approval import Approval
 
 PREFIX = "credentials_"
@@ -53,6 +53,7 @@ DESCRIPTIONS = {
     "browser_pages": "List open page tabs (target_id and origin only) on the local loopback CDP browser (127.0.0.1, default port 9222).",
     "browser_fill": "Fill a login form on the local loopback CDP browser (127.0.0.1, default port 9222) directly from Vaultwarden without returning secrets. Verifies live page origin matches the item's URIs. Never retry an uncertain fill.",
     "run_action": "Run a pinned operation with business options only. Confirm writes only after explicit user approval. Never retry an uncertain action.",
+    "exec": "Run trusted argv with credential injection after explicit consent. Never put secrets in arguments.",
     "run_job": "Run a registered read-only job for an exact login and purpose. Returns approved business metrics and rows only. No command, endpoint or secret arguments.",
     **{op: "One use by a pre-bound silent consumer. Never retry. No secret output."
        for op in sorted(delivery.ACTIONS)},
@@ -142,6 +143,10 @@ EXTRA.update({op: {"item_id": ID, "ticket": ID, "purpose": ID} for op in deliver
         "fill_username": {"type": "boolean"},
         "fill_password": {"type": "boolean"},
     },
+    exec={"item_id": ID, "confirmed": {"type": "boolean", "const": True},
+          "command": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+          "inject": exec_runner.INJECT, "cwd": {"type": "string"},
+          "timeout": {"type": "number", "exclusiveMinimum": 0, "maximum": 120, "default": 30}},
     run_job={"item_id": ID, "purpose": ID},
     run_action={"item_id": ID, "purpose": ID, "operation": ID, "confirmed": {"type": "boolean"},
                 "parameters": {"type": "array", "maxItems": 80,
@@ -160,6 +165,7 @@ EXTRA.update({op: {"item_id": ID, "ticket": ID, "purpose": ID} for op in deliver
 )
 REQUIRED = {**{op: ["ticket", "purpose"] for op in delivery.ACTIONS},
             "browser_pages": ["confirmed"], "browser_fill": ["confirmed"],
+            "exec": ["command", "inject", "confirmed"],
             "run_job": ["purpose"],
             "run_action": ["purpose", "operation", "confirmed", "parameters"],
             "login_preview": list(SOURCE), "login_import": [*SOURCE, "preview_id"],
@@ -210,18 +216,18 @@ def schema(action):
                               "properties": {k: {"const": False} for k in maintenance.CLASSES}}
     if action == "check_access":
         required.append("action")
-        constraints = {"if": {"properties": {"action": {"enum": sorted(ITEM_ACTIONS)}}},
+        constraints = {"if": {"properties": {"action": {"enum": sorted(ITEM_ACTIONS - {"exec"})}}},
                        "then": {"required": ["item_id"]},
                        "else": {"not": {"required": ["item_id"]}}}
     return {"type": "object", "properties": {**base, **EXTRA.get(action, {})},
             "required": required, "additionalProperties": False, **constraints}
 
 
-SIDE_EFFECTS = WRITES | delivery.ACTIONS | {"run_action", "browser_fill", "personal_move_to_org"}
+SIDE_EFFECTS = WRITES | delivery.ACTIONS | {"exec", "run_action", "browser_fill", "personal_move_to_org"}
 TOOLS = {PREFIX + action: {"name": PREFIX + action, "description": description,
                            "inputSchema": schema(action),
                            "annotations": {"readOnlyHint": action not in SIDE_EFFECTS,
-                                           "openWorldHint": action in delivery.ACTIONS | {"run_job", "run_action", "browser_fill", "browser_pages"},
+                                           "openWorldHint": action in delivery.ACTIONS | {"exec", "run_job", "run_action", "browser_fill", "browser_pages"},
                                            **({"destructiveHint": action != "create",
                                                "idempotentHint": False} if action in SIDE_EFFECTS else {})}}
          for action, description in {**DESCRIPTIONS, **personal.DESCRIPTIONS}.items()}
@@ -238,6 +244,8 @@ def validate(action, args):
             if value is None:
                 continue
             kind = kind[0]
+        if action == "exec" and key in {"command", "inject", "timeout"}:
+            continue
         if kind == "boolean":
             if type(value) is not bool or value is not rule.get("const", value):
                 raise ValueError
@@ -457,7 +465,13 @@ class Service:
             if action in WRITES or action in records.ACTIONS:
                 try:
                     async with self.write_lock:
-                        if action == "browser_fill":
+                        if action == "exec":
+                            fields = exec_runner.validate(args)
+                            await self.approval.require(action, args)
+                            op = records.Operation(action, args, fields)
+                            data = await self.backend.perform(op)
+                            result = await exec_runner.run(args, data)
+                        elif action == "browser_fill":
                             if "totp_selector" in args:
                                 self.authorize(org, collection, "use_totp", item_id)
                             cfg = browser_cdp.Config.for_port(args.get("port", 9222))
