@@ -124,7 +124,7 @@ def verify_fields(expected, actual):
 
 
 EXEC_FIELDS = {
-    "login": {"username": "username", "password": "password", "totp": "totp"},
+    "login": {"username": "username", "password": "password", "totp": "totp", "uri": "uris"},
     "identity": {"username": "username", "email": "email", "phone": "phone"},
     "card": {"card_number": "number", "card_code": "code", "card_holder": "cardholderName",
              "card_exp_month": "expMonth", "card_exp_year": "expYear"},
@@ -133,8 +133,19 @@ EXEC_FIELDS = {
 }
 
 
+class FieldUnavailable(Exception):
+    pass
+
+
 def exec_fields(row, fields):
     record_type = kind(row)
+    try:
+        return _extract_fields(row, record_type, fields)
+    except (LookupError, TypeError, ValueError):
+        raise FieldUnavailable from None
+
+
+def _extract_fields(row, record_type, fields):
     body = row[record_type]
     data = {}
     for field in fields:

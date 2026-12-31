@@ -14,6 +14,25 @@
 
 [exec](exec.md) 授权意味着信任调用方使用该条目的全部可引用字段，并允许以服务进程身份执行任意程序。审批摘要只显示程序名和注入键等信息，需另行核对完整调用。禁止裸环境打印命令仅能减少误操作。解释器、包装程序、动态加载、外部连接或不可信工作目录都可能导致泄密。需要限制程序或业务结果时使用预登记任务。
 
+日常受控带密命令和 SSH 登录优先使用 `credentials_exec`。`credentials_use_*` 仅用于管理员预绑定的消费端和一次性 ticket。
+
+首次使用前须与用户明确确认目标、账号、程序、参数、工作目录、只读或写入范围、注入字段及副作用。仅在同一只读排障任务中，用户已明确授权目标及只读范围时，才可在已批准范围内复用确认。目标、账号、程序或字段变化、超出范围、涉及写入或副作用时须重新确认。每次调用仍须传布尔值 `confirmed=true` 并通过已配置的审批。
+
+五类记录通用 `notes` 和 `field:<name>`（非空自定义字段名）。secureNote 仅用通用字段，其他类型还可引用以下字段。
+
+- login 可用 username、password、totp（当前验证码）、uri（首条）。
+- sshKey 可用 ssh_private_key、ssh_public_key。
+- card 可用 card_number、card_code、card_holder、card_exp_month、card_exp_year。
+- identity 可用 username、email、phone。
+
+SSH 私钥 `ssh_private_key` 等多行值必须走 `files`（0600 临时文件，环境变量只传路径）或 `stdin`，不可放入 `env`。
+
+- `InvalidArgument`（审计 `invalid_argument`）仅在策略授权后返回。检查 command、cwd、timeout、注入结构、模板和字段拼写，如将 privateKey 改为 ssh_private_key。此时尚未访问密码库，不消耗登录额度，也不说明条目是否存在。
+- `FieldUnavailable`（审计 `field_unavailable`）仅在审批通过且活动条目可见、允许执行后返回。核对记录类型、字段是否缺失、空白、含 NUL、自定义字段是否重名及 TOTP 种子格式。多行或不可打印值不能注入 env，核对程序是否支持 files 或 stdin。禁止打印字段值排查。
+- `Unavailable`（审计 `denied`）可表示未授权、未确认、审批拒绝、目标未知、不可见、跨集合、软删除、集合隐藏密码、条目禁止查看密码、要求再次验证或已归档。停止并核对授权与范围，不推断条目存在性，不猜测 ID 重试。
+
+上述错误仅返回固定错误码，不回显原始参数、字段名、路径或秘密。
+
 目标进程只获得系统默认 PATH 和指定注入项，不继承密码库会话。审计仅记录动作和结果。超时或取消时终止命令进程组并回收。文件权限无法防止同用户访问，移除临时目录无法撤回副本和外部写入。输出打码无法覆盖短值、拆分、其他编码或子进程另行取得的数据。避免调试回显，按敏感数据处理全部输出。
 
 ## 浏览器和个人库的逐次授权
@@ -50,7 +69,7 @@
 - 旧写工具只处理 type=1 的登录条目。更新以完整旧条目为基础保留未修改字段，轮换只替换密码，删除只执行 `bw delete item <id>`。不提供永久删除或取密接口。
 - 当 `viewPassword` 缺失，且登录密码或隐藏自定义字段的值缺失、为空或类型异常时，禁止用整条记录更新或复制。此时无法区分真正的空值和 CLI 隐藏的内容。仅发送 ID、集合列表或附件的命令不会回写这些字段。
 
-- 新登录额度不足或登录、同步明确被限流时返回 RateLimited。启用频率控制后，`_meta.retryAfterSeconds` 提供建议等待时间。可辨认的连接失败、登录拒绝和会话超时分别返回 ConnectionFailed、LoginRejected 和 SessionTimeout。授权不符、参数错误、目标不可见或无法分类时仍返回 Unavailable。仅授权且范围、类型均符合时比较 revisionDate，版本不符返回 StaleRevision。
+- 新登录额度不足或登录、同步明确被限流时返回 RateLimited。启用频率控制后，`_meta.retryAfterSeconds` 提供建议等待时间。可辨认的连接失败、登录拒绝和会话超时分别返回 ConnectionFailed、LoginRejected 和 SessionTimeout。授权不符、参数错误（上述 exec 分类除外）、目标不可见或无法分类时仍返回 Unavailable。仅授权且范围、类型均符合时比较 revisionDate，版本不符返回 StaleRevision。
 - 创建及改动名称、用户名或 URI 前，对同集合独占的其他活动条目做 NFKC、大小写折叠和空白归一化。名称相同，或用户名相同且主机名有交集时返回 Conflict。错误不带冲突对象详情。
 - 权限查询缺少证据、权限类型异常或整条回写存在上述风险时，返回 CollectionPermissionsUnknown 或 ItemPermissionsUnknown。明确受限、目标缺失或本地未授权仍按 Unavailable 处理。
 - 仅对写命令启用 BW_RESPONSE。只有退出码为 1、成功标记明确为 false、无结果数据且完整消息匹配允许列表的结构化失败，才返回 CollectionWriteDenied、ItemWriteDenied 或 PermissionDenied。不会解析或回显 stderr，也不会用错误子串、后续登录失败或回读错误推断写入被拒绝。已收到明确拒绝后，即使登出也失败，仍返回原拒绝原因，审计结果记为 write_rejected_cleanup_failed。
