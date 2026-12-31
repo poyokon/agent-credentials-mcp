@@ -15,6 +15,8 @@ PREFIX = "credentials_"
 
 
 class Failure(Enum):
+    FIELD_UNAVAILABLE = "FieldUnavailable"
+    INVALID_ARGUMENT = "InvalidArgument"
     CONFLICT = "Conflict"
     STALE = "StaleRevision"
     UNCERTAIN = "Uncertain"
@@ -53,7 +55,7 @@ DESCRIPTIONS = {
     "browser_pages": "List open page tabs (target_id and origin only) on the local loopback CDP browser (127.0.0.1, default port 9222).",
     "browser_fill": "Fill a login form on the local loopback CDP browser (127.0.0.1, default port 9222) directly from Vaultwarden without returning secrets. Verifies live page origin matches the item's URIs. Never retry an uncertain fill.",
     "run_action": "Run a pinned operation with business options only. Confirm writes only after explicit user approval. Never retry an uncertain action.",
-    "exec": "Run trusted argv with credential injection after explicit consent. Never put secrets in arguments.",
+    "exec": exec_runner.DESCRIPTION,
     "run_job": "Run a registered read-only job for an exact login and purpose. Returns approved business metrics and rows only. No command, endpoint or secret arguments.",
     **{op: "One use by a pre-bound silent consumer. Never retry. No secret output."
        for op in sorted(delivery.ACTIONS)},
@@ -235,17 +237,21 @@ TOOLS = {PREFIX + action: {"name": PREFIX + action, "description": description,
 
 def validate(action, args):
     spec = schema(action)
-    if not isinstance(args, dict) or not args.keys() >= set(spec["required"]):
+    required = set(spec["required"])
+    if action == "exec":
+        # Check only scope and consent before authorization.
+        required -= {"command", "inject"}
+    if not isinstance(args, dict) or not args.keys() >= required:
         raise ValueError
     for key, value in args.items():
+        if action == "exec" and key not in required:
+            continue
         rule = spec["properties"][key]
         kind = rule["type"]
         if isinstance(kind, list):
             if value is None:
                 continue
             kind = kind[0]
-        if action == "exec" and key in {"command", "inject", "timeout"}:
-            continue
         if kind == "boolean":
             if type(value) is not bool or value is not rule.get("const", value):
                 raise ValueError
@@ -439,7 +445,7 @@ class Service:
                 outcome = "ok"
                 return result
             org, collection = args["organization_id"], args["collection_id"]
-            target = args.get("action", action)
+            target = action if action == "exec" else args.get("action", action)
             item_id = args.get("item_id")
             if action == "browser_pages":
                 has_pw = any(
@@ -466,11 +472,21 @@ class Service:
                 try:
                     async with self.write_lock:
                         if action == "exec":
-                            fields = exec_runner.validate(args)
+                            try:
+                                if args.keys() - schema(action)["properties"].keys():
+                                    raise exec_runner.InvalidArgument
+                                fields = exec_runner.validate(args)
+                            except exec_runner.InvalidArgument:
+                                outcome = "invalid_argument"
+                                return Failure.INVALID_ARGUMENT
                             await self.approval.require(action, args)
                             op = records.Operation(action, args, fields)
-                            data = await self.backend.perform(op)
-                            result = await exec_runner.run(args, data)
+                            try:
+                                data = await self.backend.perform(op)
+                                result = await exec_runner.run(args, data)
+                            except records.FieldUnavailable:
+                                outcome = "field_unavailable"
+                                return Failure.FIELD_UNAVAILABLE
                         elif action == "browser_fill":
                             if "totp_selector" in args:
                                 self.authorize(org, collection, "use_totp", item_id)

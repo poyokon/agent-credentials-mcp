@@ -25,6 +25,16 @@ class Exec(unittest.IsolatedAsyncioTestCase):
     async def invoke(self, **kwargs):
         return await self.service.call(NAME, dict(BASE, **kwargs))
 
+    async def test_schema(self):
+        tool = next(tool for tool in self.service.tools() if tool["name"] == NAME)
+        channels = tool["inputSchema"]["properties"]["inject"]["properties"]
+        for spec in (tool, channels["env"], channels["files"], channels["stdin"]):
+            for term in ("notes field:<name> secureNote login username password totp uri sshKey "
+                         "ssh_private_key ssh_public_key card card_number card_code card_holder "
+                         "card_exp_month card_exp_year identity email phone files stdin 0600 "
+                         "credentials_use_*").split():
+                self.assertIn(term, spec["description"])
+
     async def test_policy(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "policy"
@@ -42,6 +52,42 @@ class Exec(unittest.IsolatedAsyncioTestCase):
                 with patch.object(self.backend, "perform") as perform:
                     self.assertIsNone(await self.invoke(item_id="two" if ids else "one"))
                     perform.assert_not_called()
+
+    async def test_static_validation_after_grant(self):
+        bad = dict(BASE, inject={"env": {"TOKEN": "privateKey"}})
+        denied = Service("agent", {GRANT + ("other",)}, self.backend)
+        with patch.object(self.backend, "perform") as perform, patch(
+                "agent_credentials_mcp.service.audit") as audit:
+            self.assertIsNone(await denied.call(NAME, bad))
+            audit.assert_called_with("exec", "denied")
+            for args in (bad, dict(BASE, cwd=1), dict(BASE, action="search"),
+                         {k: v for k, v in BASE.items() if k != "command"},
+                         {k: v for k, v in BASE.items() if k != "inject"}):
+                self.assertEqual(await self.service.call(NAME, args), Failure.INVALID_ARGUMENT)
+                audit.assert_called_with("exec", "invalid_argument")
+            perform.assert_not_called()
+
+    async def test_field_boundary(self):
+        row = dict(id="one", organizationId="org-a", collectionIds=["blue"], type=1,
+                   name="one", revisionDate="v1", login={"totp": "!", "uris": []},
+                   fields=[dict(name="dup", value=CANARY)] * 2)
+        with patch("agent_credentials_mcp.exec_runner.execute") as execute, patch(
+                "agent_credentials_mcp.service.audit") as audit:
+            for flags in (dict(deletedDate="now"), dict(collectionIds=["blue", "red"]),
+                          dict(organizationId="other")):
+                self.backend._rows["one"] = dict(row, **flags)
+                self.assertIsNone(await self.invoke(inject={"stdin": "ssh_private_key"}))
+                audit.assert_called_with("exec", "denied")
+            self.assertIsNone(await self.invoke(item_id="unknown"))
+            self.backend._rows["one"] = row
+            for field in ("notes", "field:missing", "field:dup", "ssh_private_key", "uri", "totp"):
+                self.assertEqual(await self.invoke(inject={"stdin": field}), Failure.FIELD_UNAVAILABLE)
+                audit.assert_called_with("exec", "field_unavailable")
+            for value in ("", "  ", CANARY + "\0", CANARY + "\n", CANARY + "\t"):
+                row["login"]["password"] = value
+                self.assertEqual(await self.invoke(), Failure.FIELD_UNAVAILABLE)
+                audit.assert_called_with("exec", "field_unavailable")
+            execute.assert_not_called()
 
     async def test_approval(self):
         from agent_credentials_mcp.approval import Approval
@@ -71,6 +117,12 @@ class CLI(harness.CliHarness):
         self.policy.write_text(json.dumps([dict(self.row, actions=["exec"], item_ids=["one"])]))
         self.start()
         self.assertIn(NAME, {t["name"] for t in self.rpc("tools/list")["result"]["tools"]})
+        for field, code in (("privateKey", "InvalidArgument"), ("ssh_private_key", "FieldUnavailable")):
+            result = self.call(NAME, **dict(BASE, inject={"stdin": field}))
+            self.assertEqual(result, {"isError": True, "content": [{"type": "text", "text": code}]})
+            if code == "InvalidArgument":
+                self.assertEqual(self.stages(), [])
+        self.assertEqual(self.stages()[-1], "logout")
         script = """import os,sys,pathlib
 assert not list(pathlib.Path(sys.argv[1]).iterdir())
 assert not {'BW_SESSION','BW_RO_PASSWORD','BITWARDENCLI_APPDATA_DIR','EXTRA'} & os.environ.keys()
@@ -80,7 +132,7 @@ print(os.environ['TOKEN'])"""
         output = json.loads(result["content"][0]["text"])
         self.assertEqual(output["exit_code"], 0)
         self.assertEqual(output["stdout"].strip(), "[REDACTED]")
-        self.assertEqual(self.stages(), ["force" if s == "sync" else s for s in harness.FULL])
+        self.assertEqual(self.stages(), ["force" if s == "sync" else s for s in harness.FULL] * 2)
 
     def test_logout_boundary(self):
         import asyncio
@@ -126,11 +178,11 @@ sys.exit(9)"""
         with patch.object(MockBackend, "perform") as perform:
             for command in ([], "echo", [""], [1], ["x\0"], ["env"], ["/usr/bin/printenv"],
                             ["export"], ["/bin/set"]):
-                self.assertIsNone(await self.invoke(command=command))
+                self.assertEqual(await self.invoke(command=command), Failure.INVALID_ARGUMENT)
             for cwd in ("relative", "/\0", "/missing-dir-exec", sys.executable):
-                self.assertIsNone(await self.invoke(cwd=cwd))
+                self.assertEqual(await self.invoke(cwd=cwd), Failure.INVALID_ARGUMENT)
             for timeout in (False, -1, 0, 121):
-                self.assertIsNone(await self.invoke(timeout=timeout))
+                self.assertEqual(await self.invoke(timeout=timeout), Failure.INVALID_ARGUMENT)
             perform.assert_not_called()
 
     async def test_files(self):
@@ -177,10 +229,11 @@ print(p)"""
                 self.assertRegex(data.pop("totp"), r"^\d{6}$")
             self.assertEqual(data, dict.fromkeys(fields-{"totp"}, CANARY))
         with patch("agent_credentials_mcp.exec_runner.execute") as execute:
-            for inject in ({}, {"stdin":"notes"}, {"stdin":"field:missing"}, {"stdin":"{{bad"},
+            for inject in ({}, {"stdin":"field: "}, {"stdin":"{{bad"},
+                           {"stdin":{"template":1}}, {"files":{"X":"{{privateKey}}"}},
                            {"files":{"X":{"source":" "}}}, {"env":{"PATH":"password"}},
                            {"env":{"A\n":"password"}}, {"env":{"BW_SESSION":"password"}}):
-                self.assertIsNone(await self.invoke(inject=inject))
+                self.assertEqual(await self.invoke(inject=inject), Failure.INVALID_ARGUMENT)
             execute.assert_not_called()
 
     async def test_cancel(self):
@@ -203,10 +256,12 @@ print(p)"""
         service = Service("agent", {GRANT}, backend)
         row, = (r for r in backend._records(await backend.snapshot()) if r["id"] == "one")
         self.assertEqual(row["id"], "one")
-        for flags in (dict(viewPassword=False), dict(reprompt=1), dict(archivedDate="date"),
-                      dict(login={"password":" "}), dict(login={"password":"bad\nvalue"})):
+        for flags in (dict(viewPassword=False), dict(reprompt=1), dict(archivedDate="date")):
             backend._rows["one"] = dict(row, **flags)
             self.assertIsNone(await service.call(NAME, BASE))
+        for value in (" ", "bad\nvalue"):
+            backend._rows["one"] = dict(row, login={"password": value})
+            self.assertEqual(await service.call(NAME, BASE), Failure.FIELD_UNAVAILABLE)
 
     async def test_redaction(self):
         from agent_credentials_mcp.exec_runner import patterns, project

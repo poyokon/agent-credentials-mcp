@@ -9,6 +9,7 @@ import time
 from tempfile import TemporaryDirectory
 from urllib.parse import quote, quote_plus
 
+from . import records
 from .sessions import SessionTimeout
 
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -18,10 +19,19 @@ SLOT = re.compile(r"{{([^{}]+)}}")
 CONTENT = {"oneOf": [{"type": "string"}, *[
     {"type": "object", "required": [key], "properties": {key: {"type": "string"}},
      "additionalProperties": False} for key in ("source", "template")]]}
-INJECT = {"type": "object", "additionalProperties": False, "properties": {
-    "env": {"type": "object", "additionalProperties": {"type": "string"}},
-    "files": {"type": "object", "additionalProperties": CONTENT},
-    "stdin": CONTENT}}
+DESCRIPTION = (
+    "Use credentials_exec for routine controlled commands and SSH logins after explicit consent. "
+    "Never put secrets in arguments. credentials_use_* is for admin-bound consumers and one-time tickets only. "
+    "All types including secureNote: notes, field:<name>. "
+    + "; ".join(f"{kind}: {', '.join(fields)}" for kind, fields in records.EXEC_FIELDS.items() if fields)
+    + ". Multiline values such as ssh_private_key require files (0600 temporary files) or stdin, never env."
+)
+INJECT = {"description": DESCRIPTION, "type": "object", "additionalProperties": False, "properties": {
+    "env": {"description": "Map environment names to printable fields. " + DESCRIPTION,
+            "type": "object", "additionalProperties": {"type": "string"}},
+    "files": {"description": "Map path variables to fields or templates. " + DESCRIPTION,
+              "type": "object", "additionalProperties": CONTENT},
+    "stdin": {**CONTENT, "description": "Supply a field or template. " + DESCRIPTION}}}
 
 
 def content(spec, resolve):
@@ -40,7 +50,21 @@ def content(spec, resolve):
     return SLOT.sub(lambda match: resolve(match[1].strip()), template)
 
 
+class InvalidArgument(Exception):
+    pass
+
+
+KNOWN_FIELDS = {"notes"}.union(*records.EXEC_FIELDS.values())
+
+
 def validate(args):
+    try:
+        return _validate(args)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise InvalidArgument from exc
+
+
+def _validate(args):
     command, inject = args["command"], args["inject"]
     if not isinstance(command, list) or not command or not all(
             isinstance(arg, str) and arg and "\0" not in arg for arg in command):
@@ -53,7 +77,7 @@ def validate(args):
         raise ValueError
     if "cwd" in args:
         cwd = args["cwd"]
-        if "\0" in cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd):
+        if not isinstance(cwd, str) or "\0" in cwd or not os.path.isabs(cwd) or not os.path.isdir(cwd):
             raise ValueError
     if not isinstance(inject, dict) or not inject or inject.keys() - {"env", "files", "stdin"}:
         raise ValueError
@@ -71,6 +95,8 @@ def validate(args):
 
     def collect(field):
         if not isinstance(field, str) or not field.strip() or not field.isprintable():
+            raise ValueError
+        if field not in KNOWN_FIELDS and not (field.startswith("field:") and field[6:].strip()):
             raise ValueError
         fields.add(field)
         return ""
@@ -91,7 +117,7 @@ def prepare(inject, data, directory):
     for key, field in inject.get("env", {}).items():
         value = data[field]
         if not value.isprintable():
-            raise ValueError
+            raise records.FieldUnavailable
         env[key] = value
     stdin = content(inject["stdin"], data.__getitem__).encode() if "stdin" in inject else None
     for index, (key, spec) in enumerate(inject.get("files", {}).items()):
